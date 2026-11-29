@@ -646,6 +646,17 @@ Run the `ceph` commands in `sudo cephadm shell` on any node.
     only upgrade to a 21.x release whose release notes list it. On an affected version,
     `ceph config set mgr mgr_map_cache_enabled false` stops the leak, and `ceph mgr fail`
     frees what has already leaked.
+* **CephX cipher warnings after upgrading from before 20.2.5.** Since 20.2.4, Ceph warns
+  about keys that use the old `aes` cipher. An upgrade rotates the daemon keys to
+  `aes256k`, but leaves `aes` allowed for the client keys (`client.admin`, the
+  Kubernetes users), so the cluster reports `AUTH_INSECURE_KEYS_ALLOWED` and
+  `AUTH_INSECURE_KEYS_CREATABLE` afterwards. They clear once all client keys are rotated
+  and only `aes256k` is allowed (`ceph mon set auth_allowed_ciphers aes256k`); see
+  [Health checks](https://docs.ceph.com/en/latest/rados/operations/health-checks/) for
+  the order. Rotating a Kubernetes key means handing the new key to its cluster (see
+  "Day-2 operations"), so plan it as its own maintenance step. Whether a fresh install
+  of the pinned release has them shows in the integration workflow, whose health gate
+  fails on them. The upgrade test in CI accepts these two warnings and reports them.
 * **Alerts go nowhere by default.** Alertmanager only shows them in its UI and the
   dashboard. Set `ceph_alertmanager_webhook_urls` to get notified.
 * **Firewall:** nodes accept TCP on every port from the networks in

@@ -74,7 +74,14 @@ endgroup
 
 group "Verify the upgraded cluster"
 assert_all_on "$target"
-playbook tests/integration/health.yml
+# Since 20.2.4, Ceph warns about CephX keys with the old aes cipher. The upgrade
+# rotates the daemon keys to aes256k, but the old cipher stays allowed for the
+# client keys (admin, Kubernetes) until they're migrated by hand, see the README.
+cipher_checks='"AUTH_INSECURE_KEYS_ALLOWED", "AUTH_INSECURE_KEYS_CREATABLE"'
+playbook -e "{\"ceph_health_allowed_checks\": [\"MDS_INSUFFICIENT_STANDBY\", \"MON_DISK_LOW\", $cipher_checks]}" \
+  tests/integration/health.yml
+reported=$(ceph health detail --format json | jq -r '.checks | keys[]' | paste -sd, -)
+[[ -z $reported ]] || echo "::warning::Health checks after the upgrade to $target: $reported"
 ceph orch upgrade status
 release=$(versions | awk '{ print $(NF - 1) }' | sort -u)
 [[ $(ceph osd dump --format json | jq -r .require_osd_release) == "$release" ]] \

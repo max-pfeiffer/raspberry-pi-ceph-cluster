@@ -72,11 +72,18 @@
         - name: Wait for upgrade to finish
           ansible.builtin.command: "{{ ceph_shell }} ceph orch upgrade status --format json"
           register: _upgrade
+          # Once the upgrade is done, the command prints "There are no upgrades in
+          # progress currently." instead of JSON, despite --format json.
           until: >-
             _upgrade.rc == 0
-            and (not (_upgrade.stdout | from_json).in_progress
-                 or (_upgrade.stdout | from_json).is_paused | default(false))
-          failed_when: _upgrade.rc == 0 and (_upgrade.stdout | from_json).is_paused | default(false)
+            and (_upgrade.stdout is search('no upgrades? in progress', ignorecase=true)
+                 or (_upgrade.stdout | trim is match('[{]')
+                     and (not (_upgrade.stdout | from_json).in_progress
+                          or (_upgrade.stdout | from_json).is_paused | default(false))))
+          failed_when: >-
+            _upgrade.rc == 0
+            and _upgrade.stdout | trim is match('[{]')
+            and (_upgrade.stdout | from_json).is_paused | default(false)
           retries: 180
           delay: 30
           changed_when: false

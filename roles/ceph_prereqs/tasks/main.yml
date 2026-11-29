@@ -95,7 +95,7 @@
 
     # A re-flashed node has neither ceph.conf nor daemons, but its disk may
     # still be a live OSD of the cluster on the other nodes.
-    - name: Look for Ceph OSD data on /dev/{{ _osd_devices[0] }}
+    - name: Look for Ceph OSD data on the OSD disk
       ansible.builtin.shell: |
         set -euo pipefail
         pvs --noheadings -o pv_name,vg_name 2>/dev/null \
@@ -115,7 +115,7 @@
           `ceph cephadm osd activate {{ inventory_hostname }}`. To destroy the data
           (e.g. a disk from a cluster that was torn down), add `-e wipe_osd_disks_force=true`.
 
-    - name: Wipe /dev/{{ _osd_devices[0] }}
+    - name: Wipe the OSD disk
       ansible.builtin.shell: |
         set -euo pipefail
         dev=/dev/{{ _osd_devices[0] }}

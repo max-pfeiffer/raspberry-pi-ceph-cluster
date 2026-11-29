@@ -1,0 +1,5 @@
+# Follow sourced files (like `shellcheck -x`), so a script is checked together with
+# the library it sources (tests/integration/lib.sh) even when pre-commit passes only
+# the changed script. The `# shellcheck source=` paths are relative to the repo root,
+# where pre-commit and `make lint` run.
+external-sources=true
