@@ -1,0 +1,240 @@
+---
+# Reads the cluster and plans the Kubernetes tenants (see k8s_tenants.yml): which
+# users to create or update, and which tenants to delete because they were removed
+# from ceph_k8s_clusters. Changes nothing, and stops the run when a deletion is not
+# confirmed. converge.yml runs it before its first change.
+
+- name: Validate the Kubernetes tenants in the inventory
+  ansible.builtin.assert:
+    that:
+      - item.name is string
+      - item.name is match('^[a-z0-9]([a-z0-9-]*[a-z0-9])?$')
+      - ceph_k8s_clusters | selectattr('name', 'equalto', item.name) | list | length == 1
+      - item.rbd_quota_gib | default(0) | int > 0
+      - item.cephfs_quota_gib | default(0) | int > 0
+    fail_msg: >-
+      Invalid entry in ceph_k8s_clusters: {{ item }}. Needed: a unique name of lowercase
+      letters, digits and dashes, and rbd_quota_gib and cephfs_quota_gib above 0.
+    quiet: true
+  loop: "{{ ceph_k8s_clusters }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+# Set only by `make delete-k8s-cluster NAME=<name>`, for that one run, as a string.
+# A list is refused: it can only come from a vars file. `make lint` checks that no
+# file in the repo sets the variable.
+- name: Refuse a confirmation that does not come from the make target
+  ansible.builtin.assert:
+    that: ceph_k8s_confirm_delete is not defined or ceph_k8s_confirm_delete is string
+    fail_msg: >-
+      ceph_k8s_confirm_delete must not be set in the inventory or a vars file, where it
+      would confirm every future deletion. Confirm a deletion for one run with
+      make delete-k8s-cluster NAME=<name>. Nothing was changed.
+    quiet: true
+
+- name: Read the confirmation to delete tenants
+  ansible.builtin.set_fact:
+    _k8s_confirmed: "{{ ceph_k8s_confirm_delete | default('') | split(',') | map('trim') | select | list }}"
+
+# --- Read the cluster ------------------------------------------------------------
+
+- name: List file systems for Kubernetes tenants
+  ansible.builtin.command: "{{ ceph_shell }} ceph fs ls --format json"
+  register: _k8s_filesystems
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+- name: Render the layout of the Kubernetes tenants
+  ansible.builtin.set_fact:
+    _k8s_fs: "{{ _fs }}"
+    _k8s_metadata_pool: "{{ _fs.metadata_pool }}"
+    _k8s_tenants: "{{ lookup('ansible.builtin.template', 'k8s-tenants.yml.j2') | from_yaml | default([], true) }}"
+  vars:
+    _fs: "{{ _k8s_filesystems.stdout | from_json | selectattr('name', 'equalto', ceph_k8s_filesystem) | first }}"
+    _k8s_metadata_pool: "{{ _fs.metadata_pool }}"
+
+- name: List pools for Kubernetes tenants
+  ansible.builtin.command: "{{ ceph_shell }} ceph osd pool ls detail --format json"
+  register: _k8s_pools_before
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+- name: List CephFS subvolume groups
+  ansible.builtin.command: "{{ ceph_shell }} ceph fs subvolumegroup ls {{ ceph_k8s_filesystem }} --format json"
+  register: _k8s_groups
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+# The dump contains every key of the cluster.
+- name: Read Ceph users
+  ansible.builtin.command: "{{ ceph_shell }} ceph auth ls --format json"
+  register: _k8s_auth
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+  no_log: true
+
+# Only the caps, without the keys.
+- name: Record the caps of existing Ceph users
+  ansible.builtin.set_fact:
+    _k8s_caps: "{{ (_k8s_auth.stdout | from_json).auth_dump | items2dict(key_name='entity', value_name='caps') }}"
+    _k8s_pool_names: "{{ _k8s_pools_before.stdout | from_json | map(attribute='pool_name') | list }}"
+    _k8s_group_names: "{{ _k8s_groups.stdout | from_json | map(attribute='name') | list }}"
+
+# --- Tenants on the cluster that are no longer in the inventory -----------------
+
+# Found by the names this role gives their users, pools and subvolume group. Other
+# users, pools and groups, e.g. ones an admin made by hand, are never touched.
+- name: Find tenants that were removed from the inventory
+  ansible.builtin.set_fact:
+    _k8s_delete: >-
+      {%- set out = [] -%}
+      {%- for name in (_from_users + _from_pools + _from_groups) | unique | difference(_declared) | sort -%}
+      {%-   set tenant = 'k8s-' ~ name -%}
+      {%-   set _ = out.append({
+              'name': name,
+              'users': _k8s_caps.keys() | select('match', '^client[.]' ~ (tenant | regex_escape) ~ _role_re) | sort,
+              'rbd_pool': tenant ~ '-rbd',
+              'rbd_pool_exists': (tenant ~ '-rbd') in _k8s_pool_names,
+              'cephfs_data_pool': tenant ~ '-cephfs-data',
+              'cephfs_pool_exists': (tenant ~ '-cephfs-data') in _k8s_pool_names,
+              'cephfs_pool_in_fs': (tenant ~ '-cephfs-data') in _k8s_fs.data_pools,
+              'cephfs_group': tenant,
+              'group_exists': tenant in _k8s_group_names,
+              'cephfs_rados_namespace': tenant}) -%}
+      {%- endfor -%}
+      {{ out }}
+    _k8s_unmatched: >-
+      {{ (_k8s_caps.keys() | select('match', '^client[.]k8s-') | reject('match', _user_re)
+          | difference(_k8s_tenants | map(attribute='users') | flatten | map(attribute='entity')) | list)
+         + (_k8s_pool_names | select('match', '^k8s-') | reject('match', _pool_re) | difference(_rbd_pools) | list) }}
+  vars:
+    _declared: "{{ _k8s_tenants | map(attribute='name') | list }}"
+    _rbd_pools: "{{ ceph_rbd_pools | map(attribute='name') | list }}"
+    _role_re: "-(rbd|cephfs)-(provisioner|node)$"
+    _user_re: "^client[.]k8s-(.+)-(rbd|cephfs)-(provisioner|node)$"
+    _pool_re: "^k8s-(.+)-(rbd|cephfs-data)$"
+    _from_users: >-
+      {{ _k8s_caps.keys() | select('match', _user_re)
+         | map('regex_replace', '^client[.]k8s-', '') | map('regex_replace', _role_re, '') | list }}
+    _from_pools: >-
+      {{ _k8s_pool_names | difference(_rbd_pools) | select('match', _pool_re)
+         | map('regex_replace', '^k8s-', '') | map('regex_replace', '-(rbd|cephfs-data)$', '') | list }}
+    _from_groups: "{{ _k8s_group_names | select('match', '^k8s-.') | map('regex_replace', '^k8s-', '') | list }}"
+
+- name: Warn about resources named like a tenant's that belong to none
+  ansible.builtin.debug:
+    msg: >-
+      Not managed and left alone, although named like a Kubernetes tenant's:
+      {{ _k8s_unmatched | join(', ') }}.
+  when: _k8s_unmatched | length > 0
+
+- name: List RBD images of tenants to delete
+  ansible.builtin.command: "{{ ceph_shell }} rbd ls --pool {{ item.rbd_pool }} --format json"
+  loop: "{{ _k8s_delete | selectattr('rbd_pool_exists') }}"
+  loop_control:
+    label: "{{ item.rbd_pool }}"
+  register: _k8s_del_images
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+- name: List CephFS subvolumes of tenants to delete
+  ansible.builtin.command: >-
+    {{ ceph_shell }} ceph fs subvolume ls {{ ceph_k8s_filesystem }}
+    --group_name {{ item.cephfs_group }} --format json
+  loop: "{{ _k8s_delete | selectattr('group_exists') }}"
+  loop_control:
+    label: "{{ item.cephfs_group }}"
+  register: _k8s_del_subvolumes
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+- name: Read pool usage of tenants to delete
+  ansible.builtin.command: "{{ ceph_shell }} ceph df detail --format json"
+  register: _k8s_del_df
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+  when: _k8s_delete | length > 0
+
+# What each deletion destroys, for the plan and the confirmation.
+- name: Summarize the tenants to delete
+  ansible.builtin.set_fact:
+    _k8s_delete_summary: >-
+      {%- set out = [] -%}
+      {%- for t in _k8s_delete -%}
+      {%-   set images = _k8s_del_images.results | selectattr('item.name', 'equalto', t.name)
+                         | map(attribute='stdout') | map('from_json') | flatten | length -%}
+      {%-   set subvolumes = _k8s_del_subvolumes.results | selectattr('item.name', 'equalto', t.name)
+                             | map(attribute='stdout') | map('from_json') | flatten | length -%}
+      {%-   set stored = _stats | selectattr('name', 'in', [t.rbd_pool, t.cephfs_data_pool])
+                         | map(attribute='stats.stored') | map('int') | sum -%}
+      {%-   set _ = out.append(t.name ~ ' (' ~ images ~ ' RBD images, ' ~ subvolumes ~ ' CephFS volumes, '
+                               ~ (stored | ansible.builtin.human_readable) ~ ' stored, '
+                               ~ t.users | length ~ ' users)') -%}
+      {%- endfor -%}
+      {{ out }}
+  vars:
+    _stats: "{{ (_k8s_del_df.stdout | from_json).pools if _k8s_delete | length > 0 else [] }}"
+
+- name: Plan the changes of Ceph users
+  ansible.builtin.set_fact:
+    _k8s_users_create: "{{ _users | rejectattr('entity', 'in', _k8s_caps) | list }}"
+    _k8s_users_update: >-
+      {%- set out = [] -%}
+      {%- for u in _users if u.entity in _k8s_caps and _k8s_caps[u.entity] != u.caps -%}
+      {%-   set _ = out.append(u) -%}
+      {%- endfor -%}
+      {{ out }}
+  vars:
+    _users: "{{ _k8s_tenants | map(attribute='users') | flatten }}"
+
+- name: Show the planned changes of Kubernetes tenants
+  ansible.builtin.debug:
+    msg:
+      create_users: "{{ _k8s_users_create | map(attribute='entity') | list }}"
+      update_caps: "{{ _k8s_users_update | map(attribute='entity') | list }}"
+      delete_tenants: "{{ _k8s_delete_summary }}"
+
+# --- Confirmation ---------------------------------------------------------------
+
+# Before the refusal, so a typo in the name is visible.
+- name: Warn about confirmations for tenants that are not deleted
+  ansible.builtin.debug:
+    msg: >-
+      ceph_k8s_confirm_delete names {{ _k8s_confirm_unknown | join(', ') }}, but there is no
+      such tenant to delete: still in ceph_k8s_clusters, already deleted, or a typo.
+  when: _k8s_confirm_unknown | length > 0
+  vars:
+    _k8s_confirm_unknown: "{{ _k8s_confirmed | difference(_k8s_delete | map(attribute='name')) }}"
+
+- name: Refuse to delete tenants without confirmation
+  ansible.builtin.fail:
+    msg: >-
+      These Kubernetes tenants are on the cluster but no longer in ceph_k8s_clusters:
+      {{ _k8s_delete_summary | join(', ') }}. To delete them with all their volumes, for
+      good: make delete-k8s-cluster NAME={{ _unconfirmed | join(',') }}. {{ _typo }}To keep
+      one, add it back to ceph_k8s_clusters. Nothing was changed.
+  when: _unconfirmed | length > 0 and not ansible_check_mode
+  vars:
+    _unconfirmed: "{{ _k8s_delete | map(attribute='name') | difference(_k8s_confirmed) }}"
+    _unknown: "{{ _k8s_confirmed | difference(_k8s_delete | map(attribute='name')) }}"
+    _typo: "{{ ('The confirmation named ' ~ _unknown | join(', ') ~ ', which is no such tenant. ') if _unknown | length > 0 else '' }}"
+
+- name: Warn that deleting tenants will need a confirmation
+  ansible.builtin.debug:
+    msg: >-
+      Applying this will need make delete-k8s-cluster NAME={{ _unconfirmed | join(',') }}
+      to delete {{ _unconfirmed | join(', ') }} with all their volumes.
+  when: _unconfirmed | length > 0 and ansible_check_mode
+  vars:
+    _unconfirmed: "{{ _k8s_delete | map(attribute='name') | difference(_k8s_confirmed) }}"
+
+- name: Record that the Kubernetes tenants are planned
+  ansible.builtin.set_fact:
+    _k8s_planned: true

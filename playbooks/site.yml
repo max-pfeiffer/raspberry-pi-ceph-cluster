@@ -1,4 +1,21 @@
 ---
+# A tenant deletion that is not confirmed stops the run before the first play that
+# changes something (firmware, packages, network, reboots). Without a cluster yet
+# there is nothing to check.
+- name: Select admin node
+  ansible.builtin.import_playbook: select-admin.yml
+
+- name: Check the Kubernetes tenants before changing anything
+  hosts: ceph_admin
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Plan Kubernetes tenants
+      ansible.builtin.include_role:
+        name: ceph_cluster
+        tasks_from: k8s_tenants_preflight
+      when: ceph_cluster_fsids | length > 0
+
 - name: Firmware
   ansible.builtin.import_playbook: 00-firmware.yml
 - name: Base

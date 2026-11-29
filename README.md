@@ -362,28 +362,14 @@ Run `make site` a second time. It should finish with `changed=0` on all hosts.
 
 ## Using the cluster
 
-Create a client key with the least privileges it needs. Run these commands in
-`sudo cephadm shell` on any node.
+The clients of this cluster are the Kubernetes clusters in `ceph_k8s_clusters`. Their Ceph
+users, pools and subvolume groups are created, updated and deleted by the playbooks only
+(see "Kubernetes clusters" below). The names `client.k8s-<name>-...`, `k8s-<name>-rbd`,
+`k8s-<name>-cephfs-data` and the subvolume group `k8s-<name>` belong to them; don't use
+these names for anything else.
 
-For Kubernetes, see "Kubernetes clusters" below. For other clients:
-
-**RBD** (e.g. for a VM host):
-
-```shell
-ceph auth get-or-create client.rbd-user mon 'profile rbd' osd 'profile rbd pool=rbd' > ceph.client.rbd-user.keyring
-rbd create rbd/disk01 --size 50G
-```
-
-On the client: `rbd map rbd/disk01 --id rbd-user`. It needs `ceph.conf` (`ceph config
-generate-minimal-conf`) and the keyring in `/etc/ceph/`.
-
-**CephFS**:
-
-```shell
-ceph fs authorize cephfs client.fs-user / rw > ceph.client.fs-user.keyring
-```
-
-On the client: `mount -t ceph ceph1,ceph2,ceph3:/ /mnt/cephfs -o name=fs-user,fs=cephfs`.
+Admin access is unchanged: `sudo cephadm shell` on any node gives full control, and
+anything you create there under other names is left alone by the playbooks.
 
 To make additional pools or file systems part of the code, add them to `ceph_rbd_pools`
 or `ceph_filesystems` in the inventory.
@@ -519,6 +505,37 @@ spec:
 # ... and csi-rbd-node; the same for CephFS in namespace ceph-csi-cephfs
 ```
 
+### Removing a Kubernetes cluster
+
+Delete its entry from `ceph_k8s_clusters` and run `make ceph`. The run stops before
+changing anything and shows what would be deleted, e.g.
+`test (12 RBD images, 3 CephFS volumes, 41.20 GB stored, 4 users)`. Confirm the
+deletion for that one run:
+
+```shell
+make delete-k8s-cluster NAME=test
+```
+
+This deletes, for good: the cluster's four Ceph users, its CephFS volumes with their
+snapshots, its subvolume group, ceph-csi's journal in the metadata pool, and both pools
+with all RBD images. Its CephFS mounts are evicted first, so open files don't block the
+purge. Nothing needs to happen in Kubernetes first: shut the cluster down or let its
+volumes fail. Afterwards, delete its keys from your secret store.
+
+To bring it back, add the entry again and run `make ceph`: it starts empty, with new keys.
+
+Safeguards:
+
+| Safeguard | Protects against |
+|---|---|
+| Deleting needs `make delete-k8s-cluster NAME=<name>` for each cluster: the confirmation exists for that one run, `make lint` fails if any file sets it, and the playbook refuses it from a vars file | A deleted or renamed entry, a bad merge, a typo in a name deleting a cluster unnoticed |
+| Without it, `make ceph` and `make site` stop before their first change (for `make site` also before firmware, packages, network and reboots) and show what each deletion would destroy, and a name that matches no tenant to delete | Deleting more than you expect |
+| `make ceph ANSIBLE_ARGS="--check"` shows the plan (`create_users`, `update_caps`, `delete_tenants`) without changing anything | Surprises |
+| Only resources with exactly the names above are deleted; anything else, including `client.k8s-*` users that don't fit the pattern, gets a warning and is left alone | Deleting things an admin made by hand |
+| `mon_allow_pool_delete` is only `true` while the pools are deleted, then set back | Leaving pool deletion open |
+| Every step skips what's already gone, so running the same command again completes a deletion that failed halfway | A half-deleted cluster |
+| Waits up to `ceph_k8s_purge_timeout` (30 min) for Ceph to purge the CephFS volumes before their pool leaves the file system, and says so when it runs out: run the same command again | Deleting a data pool that files still use |
+
 ## Day-2 operations
 
 | Task                        | How                                                                                                  |
@@ -527,8 +544,8 @@ spec:
 | Add a Kubernetes cluster    | Add it to `ceph_k8s_clusters`, `make ceph`, then copy its keys into your secret store (see "Kubernetes clusters") |
 | Change a Kubernetes quota   | Change `rbd_quota_gib` / `cephfs_quota_gib`, `make ceph`                                              |
 | Rotate a Kubernetes key     | `ceph auth rm client.k8s-<name>-<role>`, `make ceph` (creates it with a new key), copy the new key into your secret store, update the Kubernetes Secret, restart the ceph-csi pods. Mounts using the old key stop working once it's removed, so do this in a maintenance window |
-| Revoke a Kubernetes cluster | `ceph auth rm` its four `client.k8s-<name>-*` users. No other cluster is affected |
-| Remove a Kubernetes cluster | Delete its volumes in Kubernetes, remove it from `ceph_k8s_clusters`, then by hand: `ceph auth rm` its users, `ceph fs subvolumegroup rm cephfs k8s-<name>`, `ceph fs rm_data_pool cephfs k8s-<name>-cephfs-data`, delete both pools (needs `mon_allow_pool_delete`), delete its keys from your secret store |
+| Remove a Kubernetes cluster | Delete it from `ceph_k8s_clusters`, `make delete-k8s-cluster NAME=<name>`. Deletes its users and all its data (see "Removing a Kubernetes cluster"). No other cluster is affected |
+| Lock a Kubernetes cluster out, keep its data | `ceph auth rm` its four `client.k8s-<name>-*` users. The next `make ceph` creates them again with new keys, unless you remove the cluster |
 | Remove something            | Delete it from the repo, then remove it on the cluster by hand: `ceph config rm <who> <option>` for a config option, `ceph orch rm <service>` for a service (e.g. the monitoring stack after setting `ceph_monitoring_enabled: false`), `sudo ufw delete allow proto tcp from <network> to any` on every node for a network removed from `firewall_allowed_networks` |
 | Change the dashboard password | In the dashboard, or `ceph dashboard ac-user-set-password admin -i <file>`. The vault value is only used at bootstrap |
 | Review the service specs    | `make specs` renders them into `build/specs/` without touching the cluster                           |
@@ -580,6 +597,7 @@ Run the `ceph` commands in `sudo cephadm shell` on any node.
 | `make site` stops at "Refuse to continue on a half-bootstrapped node" | A failed bootstrap left a partial cluster. Follow the cleanup commands in the error message, then rerun. For the bootstrap output, rerun with `ANSIBLE_ARGS="-e ceph_debug=true"` |
 | SSH fails with `REMOTE HOST IDENTIFICATION HAS CHANGED` | The node was re-flashed and has new host keys: run the commands in step 8 |
 | `RECENT_CRASH` for an OSD, `ceph crash info` shows `HeartbeatMap::_check` in the backtrace | The node ran out of memory and the OSD stalled. `journalctl -k \| grep "Out of memory"` on the node shows which process was killed. If it was `ceph-mgr` on Ceph 21.2.0, see "Known Ceph bugs" under "Notes and pitfalls". Clear the warning with `ceph crash archive-all` |
+| `make ceph` or `make site` fails early at a Kubernetes tenant task with `Timed out after 120 second(s)` | The tenant plan runs before any change and reads from the MDS and the mgr volumes module, which hang when those daemons are unhealthy. Check `ceph health detail` and `ceph fs status`. To converge everything else anyway, e.g. to repair the configuration or the service specs, skip the tenants for that run: `make ceph ANSIBLE_ARGS="-e ceph_k8s_skip_tenants=true"` (or `make site ...`). For a slow but healthy cluster, raise `ceph_k8s_read_timeout` |
 | A node is unreachable after `make network` | Netplan didn't come up on the USB adapter. Log in through a keyboard and micro-HDMI console and check `ip link` and `netplan get` |
 
 ## Notes and pitfalls

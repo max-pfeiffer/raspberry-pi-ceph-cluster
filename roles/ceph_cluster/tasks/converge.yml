@@ -1,4 +1,10 @@
 ---
+# Before the first change: a tenant deletion that is not confirmed stops the run
+# while nothing has been changed. Planned again here when site.yml already did, as
+# its earlier plays may have taken long (reboots).
+- name: Plan Kubernetes tenants before changing anything
+  ansible.builtin.include_tasks: k8s_tenants_preflight.yml
+
 - name: Read current cluster configuration
   ansible.builtin.command: "{{ ceph_shell }} ceph config dump --format json"
   register: _config_dump
@@ -94,11 +100,14 @@
   vars:
     ceph_spec: cephfs.yml
 
-# In check mode, a new file system was not created.
+# Also without any tenant in the inventory: the tasks then find resources of
+# tenants that were removed from it. In check mode, a new file system was not
+# created.
 - name: Converge Kubernetes tenants
   ansible.builtin.include_tasks: k8s_tenants.yml
   when: >-
-    ceph_k8s_clusters | length > 0
+    not ceph_k8s_skip_tenants | bool
+    and (ceph_k8s_clusters | length > 0 or ceph_filesystems | length > 0)
     and (not ansible_check_mode
          or ceph_k8s_filesystem in (_filesystems.stdout | from_json | map(attribute='name') | list))
 

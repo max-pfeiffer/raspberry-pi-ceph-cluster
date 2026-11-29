@@ -1,0 +1,208 @@
+---
+# Deletes the tenants in _k8s_delete with their users and all their data. Every step
+# skips what is already gone, so the next run completes a run that failed halfway.
+
+- name: Remove Ceph users of deleted tenants
+  ansible.builtin.command:
+    argv: "{{ ceph_shell.split() + ['ceph', 'auth', 'rm', item] }}"
+  loop: "{{ _k8s_delete | map(attribute='users') | flatten }}"
+  changed_when: true
+
+# A mount keeps its session after its key is removed, and its open files would
+# keep the purge below waiting.
+- name: Read the active MDS ranks
+  ansible.builtin.command: "{{ ceph_shell }} ceph fs get {{ ceph_k8s_filesystem }} --format json"
+  register: _k8s_fs_map
+  changed_when: false
+  check_mode: false
+
+- name: List CephFS clients
+  ansible.builtin.command: "{{ ceph_shell }} ceph tell mds.{{ ceph_k8s_filesystem }}:{{ item }} client ls --format json"
+  loop: "{{ (_k8s_fs_map.stdout | from_json).mdsmap.in }}"
+  register: _k8s_mds_clients
+  changed_when: false
+  check_mode: false
+
+- name: Evict CephFS clients of deleted tenants
+  ansible.builtin.command: "{{ ceph_shell }} ceph tell mds.{{ ceph_k8s_filesystem }}:{{ item.rank }} client evict id={{ item.id }}"
+  loop: "{{ _evict }}"
+  loop_control:
+    label: "{{ item.user }} (client {{ item.id }})"
+  changed_when: true
+  vars:
+    # Also after an earlier run already removed the users.
+    _ids: >-
+      {%- set out = [] -%}
+      {%- for t in _k8s_delete -%}
+      {%-   set _ = out.extend(['k8s-' ~ t.name ~ '-cephfs-provisioner', 'k8s-' ~ t.name ~ '-cephfs-node']) -%}
+      {%- endfor -%}
+      {{ out }}
+    _evict: >-
+      {%- set out = [] -%}
+      {%- for r in _k8s_mds_clients.results -%}
+      {%-   for c in r.stdout | from_json
+              if (c.client_metadata | default({})).entity_id | default('') in _ids -%}
+      {%-     set _ = out.append({'rank': r.item, 'id': c.id, 'user': c.client_metadata.entity_id}) -%}
+      {%-   endfor -%}
+      {%- endfor -%}
+      {{ out }}
+
+# RBD images need no step of their own: they go with their pool.
+- name: List CephFS subvolumes of deleted tenants
+  ansible.builtin.command: >-
+    {{ ceph_shell }} ceph fs subvolume ls {{ ceph_k8s_filesystem }}
+    --group_name {{ item.cephfs_group }} --format json
+  loop: "{{ _k8s_delete | selectattr('group_exists') }}"
+  loop_control:
+    label: "{{ item.cephfs_group }}"
+  register: _k8s_rm_subvolumes
+  changed_when: false
+  check_mode: false
+
+- name: Record the CephFS subvolumes of deleted tenants
+  ansible.builtin.set_fact:
+    _k8s_rm_subvolume_list: >-
+      {%- set out = [] -%}
+      {%- for r in _k8s_rm_subvolumes.results -%}
+      {%-   for s in r.stdout | from_json -%}
+      {%-     set _ = out.append({'group': r.item.cephfs_group, 'name': s.name}) -%}
+      {%-   endfor -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: List snapshots of CephFS subvolumes of deleted tenants
+  ansible.builtin.command: >-
+    {{ ceph_shell }} ceph fs subvolume snapshot ls {{ ceph_k8s_filesystem }} {{ item.name }}
+    --group_name {{ item.group }} --format json
+  loop: "{{ _k8s_rm_subvolume_list }}"
+  loop_control:
+    label: "{{ item.group }}/{{ item.name }}"
+  register: _k8s_rm_snapshots
+  changed_when: false
+  check_mode: false
+
+# A subvolume with snapshots can't be removed.
+- name: Remove snapshots of CephFS subvolumes of deleted tenants
+  ansible.builtin.command: >-
+    {{ ceph_shell }} ceph fs subvolume snapshot rm {{ ceph_k8s_filesystem }} {{ item.name }}
+    {{ item.snapshot }} --group_name {{ item.group }} --force
+  loop: "{{ _snapshots }}"
+  loop_control:
+    label: "{{ item.group }}/{{ item.name }}@{{ item.snapshot }}"
+  changed_when: true
+  vars:
+    _snapshots: >-
+      {%- set out = [] -%}
+      {%- for r in _k8s_rm_snapshots.results -%}
+      {%-   for snap in r.stdout | from_json -%}
+      {%-     set _ = out.append(r.item | combine({'snapshot': snap.name})) -%}
+      {%-   endfor -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Remove CephFS subvolumes of deleted tenants
+  ansible.builtin.command: >-
+    {{ ceph_shell }} ceph fs subvolume rm {{ ceph_k8s_filesystem }} {{ item.name }}
+    --group_name {{ item.group }} --force
+  loop: "{{ _k8s_rm_subvolume_list }}"
+  loop_control:
+    label: "{{ item.group }}/{{ item.name }}"
+  changed_when: true
+
+# Removing a subvolume moves it to the trash, and the mgr purges its files in the
+# background. The data pool may only leave the file system once that is done.
+# Not failing here, so the task below can explain a timeout.
+- name: Wait until the CephFS data of deleted tenants is purged
+  ansible.builtin.command: "{{ ceph_shell }} ceph df detail --format json"
+  register: _k8s_purge_df
+  until: >-
+    _k8s_purge_df.rc == 0
+    and (_k8s_purge_df.stdout | from_json).pools
+        | selectattr('name', 'in', _k8s_purge_pools)
+        | map(attribute='stats.objects') | map('int') | sum == 0
+  retries: "{{ (ceph_k8s_purge_timeout | int / 10) | round(0, 'ceil') | int }}"
+  delay: 10
+  changed_when: false
+  failed_when: false
+  # In check mode nothing was removed, so there is nothing to wait for.
+  when: not ansible_check_mode and _k8s_purge_pools | length > 0
+  vars:
+    _k8s_purge_pools: "{{ _k8s_delete | selectattr('cephfs_pool_exists') | map(attribute='cephfs_data_pool') | list }}"
+
+- name: Stop when the purge did not finish in time
+  ansible.builtin.fail:
+    msg: >-
+      Ceph is still purging the CephFS volumes of {{ _k8s_delete | map(attribute='name') | join(', ') }}:
+      {{ _left }} objects left in {{ _k8s_purge_pools | join(', ') }} after
+      {{ ceph_k8s_purge_timeout }} seconds. The users and volumes are already removed. Run the
+      same command again to wait and finish the deletion, or raise ceph_k8s_purge_timeout.
+      If the number doesn't go down, a client may still hold files open:
+      `ceph tell mds.{{ ceph_k8s_filesystem }}:0 client ls`.
+  when: >-
+    _k8s_purge_df is not skipped
+    and (_k8s_purge_df.rc != 0 or _left | int > 0)
+  vars:
+    _k8s_purge_pools: "{{ _k8s_delete | selectattr('cephfs_pool_exists') | map(attribute='cephfs_data_pool') | list }}"
+    _left: >-
+      {{ ((_k8s_purge_df.stdout | from_json).pools
+          | selectattr('name', 'in', _k8s_purge_pools)
+          | map(attribute='stats.objects') | map('int') | sum)
+         if _k8s_purge_df.rc | default(1) == 0 else 'an unknown number of' }}
+
+- name: Remove CephFS subvolume groups of deleted tenants
+  ansible.builtin.command: "{{ ceph_shell }} ceph fs subvolumegroup rm {{ ceph_k8s_filesystem }} {{ item.cephfs_group }}"
+  loop: "{{ _k8s_delete | selectattr('group_exists') }}"
+  loop_control:
+    label: "{{ item.cephfs_group }}"
+  changed_when: true
+
+- name: List CephFS journal objects of deleted tenants
+  ansible.builtin.command:
+    argv: "{{ ceph_shell.split() + ['rados', '--pool', _k8s_metadata_pool, '--namespace', item.cephfs_rados_namespace, 'ls'] }}"
+  loop: "{{ _k8s_delete }}"
+  loop_control:
+    label: "{{ item.cephfs_rados_namespace }}"
+  register: _k8s_rm_journals
+  changed_when: false
+  check_mode: false
+
+- name: Remove CephFS journal objects of deleted tenants
+  ansible.builtin.command:
+    argv: "{{ ceph_shell.split() + ['rados', '--pool', _k8s_metadata_pool, '--namespace', item.0.item.cephfs_rados_namespace, 'rm', item.1] }}"
+  loop: "{{ _k8s_rm_journals.results | ansible.builtin.subelements('stdout_lines') }}"
+  loop_control:
+    label: "{{ item.0.item.cephfs_rados_namespace }}/{{ item.1 }}"
+  changed_when: true
+
+- name: Remove CephFS data pools of deleted tenants from the file system
+  ansible.builtin.command: "{{ ceph_shell }} ceph fs rm_data_pool {{ ceph_k8s_filesystem }} {{ item.cephfs_data_pool }}"
+  loop: "{{ _k8s_delete | selectattr('cephfs_pool_in_fs') }}"
+  loop_control:
+    label: "{{ item.cephfs_data_pool }}"
+  changed_when: true
+
+# Also deletes the RBD images, with their snapshots and trash.
+- name: Delete pools of deleted tenants
+  vars:
+    _delete_pools: >-
+      {{ (_k8s_delete | selectattr('rbd_pool_exists') | map(attribute='rbd_pool') | list)
+         + (_k8s_delete | selectattr('cephfs_pool_exists') | map(attribute='cephfs_data_pool') | list) }}
+    # The value ceph_config sets, so the next run finds nothing to change.
+    _allow_pool_delete: >-
+      {{ (ceph_config + ceph_config_extra) | selectattr('who', 'equalto', 'mon')
+         | selectattr('option', 'equalto', 'mon_allow_pool_delete')
+         | map(attribute='value') | last | default('false') }}
+  when: _delete_pools | length > 0
+  block:
+    - name: Allow pool deletion for this run
+      ansible.builtin.command: "{{ ceph_shell }} ceph config set mon mon_allow_pool_delete true"
+      changed_when: true
+
+    - name: Delete pools of deleted tenants
+      ansible.builtin.command: "{{ ceph_shell }} ceph osd pool rm {{ item }} {{ item }} --yes-i-really-really-mean-it"
+      loop: "{{ _delete_pools }}"
+      changed_when: true
+  always:
+    - name: Restore the pool deletion setting
+      ansible.builtin.command: "{{ ceph_shell }} ceph config set mon mon_allow_pool_delete {{ _allow_pool_delete }}"
+      changed_when: true

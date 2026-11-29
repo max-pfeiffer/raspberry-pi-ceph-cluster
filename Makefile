@@ -19,10 +19,10 @@ VENV_MARKER        := .venv/.synced
 COLLECTIONS_MARKER := collections/.installed
 DEPS               := $(VENV_MARKER) $(COLLECTIONS_MARKER)
 
-.PHONY: help deps hooks lint test check-pins check clean cloud-init cloud-init-copy specs ping site firmware base network ceph-prereqs ceph upgrade reboot
+.PHONY: help deps hooks lint test check-pins check clean cloud-init cloud-init-copy specs ping site firmware base network ceph-prereqs ceph delete-k8s-cluster upgrade reboot
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-14s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-20s %s\n", $$1, $$2}'
 
 # --- Environment ----------------------------------------------------------------
 
@@ -47,6 +47,10 @@ lint: $(DEPS) ## Run yamllint, ansible-lint, shellcheck, actionlint and the vaul
 	$(RUN) shellcheck scripts/*.sh tests/integration/*.sh
 	$(RUN) actionlint
 	scripts/check-vault-encrypted.sh $$(git ls-files '*vault.yml')
+	@# Set in a file, it would confirm every future deletion of a Kubernetes cluster.
+	@if git grep -nE '^[[:space:]]*ceph_k8s_confirm_delete[[:space:]]*:' -- '*.yml' '*.yaml'; then \
+	  echo "ceph_k8s_confirm_delete must not be set in a file, see make delete-k8s-cluster" >&2; exit 1; \
+	fi
 
 # Runs against a copy of the inventory without vault.yml, with dummy secrets and
 # a dummy SSH key: no vault password is needed (CI, Dependabot and fork PRs have
@@ -127,6 +131,11 @@ ceph-prereqs: $(DEPS) ## Podman, cephadm, optional OSD disk wipe (ANSIBLE_ARGS="
 
 ceph: $(DEPS) ## Bootstrap and converge the Ceph cluster
 	$(PLAYBOOK) playbooks/40-ceph-cluster.yml
+
+# The only way to confirm a deletion: for this one run, never stored in a file.
+delete-k8s-cluster: $(DEPS) ## Delete Kubernetes clusters removed from ceph_k8s_clusters with all their data: NAME=<name>[,<name>]
+	@[[ "$(NAME)" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$$ ]] || { echo "Usage: make delete-k8s-cluster NAME=test" >&2; exit 1; }
+	$(PLAYBOOK) playbooks/40-ceph-cluster.yml -e 'ceph_k8s_confirm_delete=$(NAME)'
 
 upgrade: $(DEPS) ## Upgrade Ceph to ceph_version from inventory
 	$(PLAYBOOK) playbooks/upgrade-ceph.yml

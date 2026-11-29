@@ -43,6 +43,19 @@ ceph_expected_osds: "{{ groups['ceph'] | length }}"
 # Kubernetes clusters as tenants (see ceph_k8s_clusters in the inventory). They
 # use the first file system.
 ceph_k8s_clusters: []
+# Deleting a tenant removed from ceph_k8s_clusters is confirmed for one run with
+# `make delete-k8s-cluster NAME=<name>`, which sets ceph_k8s_confirm_delete.
+# Deliberately not defined here: no file may set it (checked by `make lint`).
+# How long a deletion waits for Ceph to purge the tenant's CephFS volumes, in
+# seconds. Running the same command again continues the wait.
+ceph_k8s_purge_timeout: 1800
+# Seconds each read of the tenant plan may take. The plan runs before any change,
+# so a hanging MDS or mgr would otherwise block every run, repairs included.
+ceph_k8s_read_timeout: 120
+# Skips the Kubernetes tenants altogether (no plan, no create, update or delete),
+# to converge a cluster whose MDS or mgr doesn't answer:
+# `make ceph ANSIBLE_ARGS="-e ceph_k8s_skip_tenants=true"`.
+ceph_k8s_skip_tenants: false
 ceph_k8s_filesystem: "{{ ceph_filesystems[0].name }}"
 # Initial PGs of each tenant pool. With 3 OSDs, every OSD holds a copy of every
 # PG and refuses new pools above mon_max_pg_per_osd (250), so the pools start
