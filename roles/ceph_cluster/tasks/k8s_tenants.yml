@@ -1,7 +1,7 @@
 ---
 # Kubernetes clusters as tenants (ceph_k8s_clusters): per cluster an RBD pool with
-# a quota, a CephFS data pool with a subvolume group and its quota, and Ceph users
-# restricted to them. A cluster removed from the list is deleted, with its users and
+# a quota, a CephFS data pool with a subvolume group and its quota (unless the
+# cluster has no cephfs_quota_gib), and Ceph users restricted to them. A cluster removed from the list is deleted, with its users and
 # all its data, volumes included, once confirmed with `make delete-k8s-cluster
 # NAME=<name>`. The keys stay in Ceph; see the README for handing them to the
 # Kubernetes clusters.
@@ -16,7 +16,7 @@
 
 - name: Create pools for Kubernetes tenants
   ansible.builtin.command: "{{ ceph_shell }} ceph osd pool create {{ item }} {{ ceph_k8s_pool_pg_num }}"
-  loop: "{{ _k8s_tenants | map(attribute='rbd_pool') + _k8s_tenants | map(attribute='cephfs_data_pool') }}"
+  loop: "{{ _k8s_tenants | map(attribute='rbd_pool') + _k8s_tenants | selectattr('cephfs') | map(attribute='cephfs_data_pool') }}"
   when: item not in _k8s_pool_names
   changed_when: true
 
@@ -53,7 +53,7 @@
 # Also tags the pool with the cephfs application.
 - name: Add the CephFS data pools to the file system
   ansible.builtin.command: "{{ ceph_shell }} ceph fs add_data_pool {{ ceph_k8s_filesystem }} {{ item.cephfs_data_pool }}"
-  loop: "{{ _k8s_tenants }}"
+  loop: "{{ _k8s_tenants | selectattr('cephfs') }}"
   loop_control:
     label: "{{ item.cephfs_data_pool }}"
   when: item.cephfs_data_pool not in _k8s_fs.data_pools
@@ -65,7 +65,7 @@
   ansible.builtin.command: >-
     {{ ceph_shell }} ceph fs subvolumegroup create {{ ceph_k8s_filesystem }} {{ item.cephfs_group }}
     --pool_layout {{ item.cephfs_data_pool }} --size {{ item.cephfs_quota_bytes }}
-  loop: "{{ _k8s_tenants }}"
+  loop: "{{ _k8s_tenants | selectattr('cephfs') }}"
   loop_control:
     label: "{{ item.cephfs_group }}"
   when: item.cephfs_group not in _k8s_group_names
@@ -73,7 +73,7 @@
 
 - name: Read CephFS subvolume groups
   ansible.builtin.command: "{{ ceph_shell }} ceph fs subvolumegroup info {{ ceph_k8s_filesystem }} {{ item.cephfs_group }}"
-  loop: "{{ _k8s_tenants }}"
+  loop: "{{ _k8s_tenants | selectattr('cephfs') }}"
   loop_control:
     label: "{{ item.cephfs_group }}"
   register: _k8s_group_info

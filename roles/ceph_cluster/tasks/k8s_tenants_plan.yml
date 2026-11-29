@@ -11,10 +11,11 @@
       - item.name is match('^[a-z0-9]([a-z0-9-]*[a-z0-9])?$')
       - ceph_k8s_clusters | selectattr('name', 'equalto', item.name) | list | length == 1
       - item.rbd_quota_gib | default(0) | int > 0
-      - item.cephfs_quota_gib | default(0) | int > 0
+      - item.cephfs_quota_gib is not defined or item.cephfs_quota_gib | int > 0
     fail_msg: >-
       Invalid entry in ceph_k8s_clusters: {{ item }}. Needed: a unique name of lowercase
-      letters, digits and dashes, and rbd_quota_gib and cephfs_quota_gib above 0.
+      letters, digits and dashes, rbd_quota_gib above 0, and cephfs_quota_gib above 0
+      or left out (RBD only).
     quiet: true
   loop: "{{ ceph_k8s_clusters }}"
   loop_control:
@@ -83,6 +84,28 @@
     _k8s_caps: "{{ (_k8s_auth.stdout | from_json).auth_dump | items2dict(key_name='entity', value_name='caps') }}"
     _k8s_pool_names: "{{ _k8s_pools_before.stdout | from_json | map(attribute='pool_name') | list }}"
     _k8s_group_names: "{{ _k8s_groups.stdout | from_json | map(attribute='name') | list }}"
+
+# Removing cephfs_quota_gib from a tenant would leave its CephFS volumes, users and
+# pool behind, unmanaged. Taking CephFS away from a tenant is a manual step.
+- name: Refuse to take CephFS away from a tenant that has it
+  ansible.builtin.fail:
+    msg: >-
+      These Kubernetes tenants have no cephfs_quota_gib in ceph_k8s_clusters, but CephFS
+      resources on the cluster: {{ _leftovers | join(', ') }}. Add cephfs_quota_gib back to
+      keep them. To drop CephFS from a tenant, remove its CephFS volumes, users, subvolume
+      group and data pool by hand first (see "Remove something" in the README). Nothing
+      was changed.
+  when: _leftovers | length > 0
+  vars:
+    _leftovers: >-
+      {%- set out = [] -%}
+      {%- for t in _k8s_tenants | rejectattr('cephfs') -%}
+      {%-   set users = _k8s_caps.keys() | select('match', '^client[.]k8s-' ~ (t.name | regex_escape) ~ '-cephfs-(provisioner|node)$') | list -%}
+      {%-   set found = users + ([t.cephfs_data_pool] if t.cephfs_data_pool in _k8s_pool_names else [])
+                        + (['subvolume group ' ~ t.cephfs_group] if t.cephfs_group in _k8s_group_names else []) -%}
+      {%-   if found -%}{%- set _ = out.append(t.name ~ ' (' ~ found | sort | join(', ') ~ ')') -%}{%- endif -%}
+      {%- endfor -%}
+      {{ out }}
 
 # --- Tenants on the cluster that are no longer in the inventory -----------------
 

@@ -42,10 +42,11 @@ no separate cluster (replication) network.
 * Replicated pools with `size=3`, `min_size=2`. There are too few hosts for erasure coding.
 * Capacity: about 2.7 TiB raw (3 × 1 TB), about 0.9 TiB usable; plan for about 780 GiB because of the 85 % nearfull limit
 * CephFS `cephfs` with 2 MDS (active + standby) on `ceph2` and `ceph3`, and an RBD pool `rbd`
-* Kubernetes clusters `production` and `test` are tenants: each has its own RBD pool and
-  CephFS data pool with subvolume group, a quota on both, and its own Ceph users that can
-  only reach these. Their keys exist only in Ceph and are never stored in a repo: copy
-  them into your own secret store (see "Kubernetes clusters")
+* Kubernetes clusters `production`, `test` and `core-services` are tenants: each has its
+  own RBD pool and (except `core-services`, which uses only RBD) CephFS data pool with
+  subvolume group, a quota on each, and its own Ceph users that can only reach these.
+  Their keys exist only in Ceph and are never stored in a repo: copy them into your own
+  secret store (see "Kubernetes clusters")
 * Monitoring (Prometheus, Grafana, Alertmanager) runs on a Kubernetes cluster, not on the
   Pis. The nodes run only the exporters: node-exporter, ceph-exporter and the MGR's
   prometheus module (see "Monitoring")
@@ -382,7 +383,8 @@ or `ceph_filesystems` in the inventory.
 ## Kubernetes clusters
 
 The Kubernetes clusters are listed in `ceph_k8s_clusters`
-(`inventory/group_vars/ceph/main.yml`). `make ceph` creates for each cluster `<name>`:
+(`inventory/group_vars/ceph/main.yml`). `make ceph` creates for each cluster `<name>`
+the RBD resources, and the CephFS resources only if it has a `cephfs_quota_gib`:
 
 | Ceph resource | Name | Purpose |
 |---|---|---|
@@ -390,7 +392,11 @@ The Kubernetes clusters are listed in `ceph_k8s_clusters`
 | CephFS data pool | `k8s-<name>-cephfs-data` | File data of the cluster's CephFS volumes |
 | CephFS subvolume group | `k8s-<name>` | Parent of all CephFS volumes (RWX), quota `cephfs_quota_gib`, data in the pool above |
 | RADOS namespace | `k8s-<name>` in the metadata pool | ceph-csi's CephFS volume journal |
-| Ceph users | `client.k8s-<name>-{rbd,cephfs}-{provisioner,node}` | Caps limited to the pools, namespace and path above |
+| Ceph users | `client.k8s-<name>-rbd-{provisioner,node}`, `client.k8s-<name>-cephfs-{provisioner,node}` | Caps limited to the pools, namespace and path above |
+
+A cluster without `cephfs_quota_gib` (like `core-services`) gets only the RBD pool and the
+two RBD users. Adding `cephfs_quota_gib` later adds its CephFS resources. Taking it away
+again is refused while the CephFS resources exist: remove them by hand first.
 
 The caps are in `roles/ceph_cluster/templates/k8s-tenants.yml.j2`, and `make ceph` corrects
 any drift. A key of one cluster can't read or change the volumes of another. Exception:
@@ -410,7 +416,8 @@ into that store so it's never written to a file:
 ssh ansible@ceph1 sudo cephadm shell -- ceph auth print-key client.k8s-production-rbd-node
 ```
 
-ceph-csi expects four Secrets per Kubernetes cluster:
+ceph-csi expects four Secrets per Kubernetes cluster (only the two RBD ones for a
+cluster without CephFS):
 
 | Kubernetes Secret (suggested name) | Fields | Ceph user | Used for |
 |---|---|---|---|

@@ -6,7 +6,7 @@
 # Covered: base, ceph_prereqs and ceph_cluster roles, a second run that must
 # change nothing, check mode, and the health gate.
 # Also covered: the Kubernetes tenants (pools, quotas, subvolume groups, users),
-# and tearing one down: the confirmation (refused before any change), deleting it
+# one with RBD only, refusing to take CephFS away from a tenant, and tearing one down: the confirmation (refused before any change), deleting it
 # with its volumes, creating it again.
 # Also covered: the exporters for the external monitoring (and no on-cluster
 # stack), the firewall rule for it, zram (if the runner's kernel has it), and the
@@ -145,13 +145,34 @@ for cluster in production test; do
       || { echo "::error::User client.k8s-$cluster-$role is missing."; exit 1; }
   done
 done
+# core-services has RBD only.
+ceph osd pool ls detail --format json \
+  | jq -e '.[] | select(.pool_name == "k8s-core-services-rbd") | (.application_metadata | has("rbd")) and .quota_max_bytes == 107374182400' >/dev/null \
+  || { echo "::error::Pool k8s-core-services-rbd is missing, not initialized or has the wrong quota."; exit 1; }
+for role in rbd-provisioner rbd-node; do
+  ceph auth get "client.k8s-core-services-$role" >/dev/null 2>&1 \
+    || { echo "::error::User client.k8s-core-services-$role is missing."; exit 1; }
+done
+for role in cephfs-provisioner cephfs-node; do
+  ! ceph auth get "client.k8s-core-services-$role" >/dev/null 2>&1 \
+    || { echo "::error::The RBD-only tenant core-services has the CephFS user $role."; exit 1; }
+done
+! ceph osd pool ls --format json | jq -e 'index("k8s-core-services-cephfs-data")' >/dev/null \
+  || { echo "::error::The RBD-only tenant core-services has a CephFS data pool."; exit 1; }
+! ceph fs subvolumegroup ls cephfs --format json | jq -e '.[] | select(.name == "k8s-core-services")' >/dev/null \
+  || { echo "::error::The RBD-only tenant core-services has a subvolume group."; exit 1; }
 endgroup
 
 # --- Tearing down a Kubernetes tenant -------------------------------------------
 
-tenants() { # The inventory's tenants, limited to the names given.
+tenants() { # The inventory's tenants, limited to the names given; <name>:rbd for RBD only.
   local list=() name
-  for name in "$@"; do list+=("{\"name\": \"$name\", \"rbd_quota_gib\": 200, \"cephfs_quota_gib\": 100}"); done
+  for name in "$@"; do
+    case $name in
+      *:rbd) list+=("{\"name\": \"${name%:rbd}\", \"rbd_quota_gib\": 100}") ;;
+      *) list+=("{\"name\": \"$name\", \"rbd_quota_gib\": 200, \"cephfs_quota_gib\": 100}") ;;
+    esac
+  done
   local IFS=,
   echo "{\"ceph_k8s_clusters\": [${list[*]}]}"
 }
@@ -182,12 +203,17 @@ canary='{"ceph_config_extra": [
   {"who": "global", "option": "mon_warn_on_pool_no_redundancy", "value": "false"},
   {"who": "mgr", "option": "mgr_standby_modules", "value": "false"},
   {"who": "mgr", "option": "mgr_stats_period", "value": "7"}]}'
-expect_refusal "make delete-k8s-cluster NAME=test" -e "$(tenants production)" -e "$canary"
+expect_refusal "make delete-k8s-cluster NAME=test" -e "$(tenants production core-services:rbd)" -e "$canary"
 [[ $(ceph config get mgr mgr_stats_period) != 7 ]] \
   || { echo "::error::The refused run changed the configuration before refusing."; exit 1; }
-expect_refusal "named tset, which is no such tenant" -e "$(tenants production)" -e ceph_k8s_confirm_delete=tset
+expect_refusal "named tset, which is no such tenant" -e "$(tenants production core-services:rbd)" -e ceph_k8s_confirm_delete=tset
 # As a list, it can only come from a vars file.
-expect_refusal "must not be set in the inventory" -e "$(tenants production)" -e '{"ceph_k8s_confirm_delete": ["test"]}'
+expect_refusal "must not be set in the inventory" -e "$(tenants production core-services:rbd)" -e '{"ceph_k8s_confirm_delete": ["test"]}'
+# Taking CephFS away from a tenant would leave its CephFS resources behind.
+expect_refusal "have no cephfs_quota_gib in ceph_k8s_clusters, but CephFS resources" \
+  -e "$(tenants production test:rbd core-services:rbd)" -e "$canary"
+[[ $(ceph config get mgr mgr_stats_period) != 7 ]] \
+  || { echo "::error::The run refused for CephFS changed the configuration before refusing."; exit 1; }
 for user in $(test_users); do
   user_exists "$user" || { echo "::error::A refused run removed $user."; exit 1; }
 done
@@ -195,7 +221,7 @@ pool_exists k8s-test-rbd || { echo "::error::A refused run deleted k8s-test-rbd.
 endgroup
 
 group "Tearing down a tenant: the skip switch lets a repair run past the pending deletion"
-converge -e "$(tenants production)" -e ceph_k8s_skip_tenants=true | tee "$work/skipped.log"
+converge -e "$(tenants production core-services:rbd)" -e ceph_k8s_skip_tenants=true | tee "$work/skipped.log"
 grep -qF "ceph_k8s_skip_tenants is set" "$work/skipped.log" \
   || { echo "::error::The skip switch was not reported."; exit 1; }
 for user in $(test_users); do
@@ -207,7 +233,7 @@ done
 endgroup
 
 group "Tearing down a tenant: deleted with its volumes once confirmed"
-converge -e "$(tenants production)" -e ceph_k8s_confirm_delete=test
+converge -e "$(tenants production core-services:rbd)" -e ceph_k8s_confirm_delete=test
 for user in $(test_users); do
   ! user_exists "$user" || { echo "::error::$user was not removed."; exit 1; }
 done
@@ -218,21 +244,22 @@ done
   || { echo "::error::The subvolume group k8s-test was not deleted."; exit 1; }
 [[ $(ceph config get mon mon_allow_pool_delete) == false ]] \
   || { echo "::error::mon_allow_pool_delete was not set back."; exit 1; }
-for pool in k8s-production-rbd k8s-production-cephfs-data; do
+for pool in k8s-production-rbd k8s-production-cephfs-data k8s-core-services-rbd; do
   pool_exists "$pool" || { echo "::error::Deleting test deleted $pool."; exit 1; }
 done
-for user in client.admin client.admin-backup client.k8s-production-rbd-node client.k8s-production-cephfs-node; do
+for user in client.admin client.admin-backup client.k8s-production-rbd-node client.k8s-production-cephfs-node \
+  client.k8s-core-services-rbd-node; do
   user_exists "$user" || { echo "::error::Deleting test removed $user."; exit 1; }
 done
 endgroup
 
 group "Tearing down a tenant: the next run changes nothing"
-converge -e "$(tenants production)" | tee "$work/after-delete.log"
+converge -e "$(tenants production core-services:rbd)" | tee "$work/after-delete.log"
 assert_unchanged "$work/after-delete.log" "The run after deleting a tenant"
 endgroup
 
 group "Tearing down a tenant: created again when added back"
-converge -e "$(tenants production test)"
+converge -e "$(tenants production test core-services:rbd)"
 for user in $(test_users); do
   user_exists "$user" || { echo "::error::$user was not created again."; exit 1; }
 done
