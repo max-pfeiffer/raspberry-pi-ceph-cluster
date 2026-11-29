@@ -6,6 +6,11 @@ ceph_specs_dir: /etc/ceph/specs
 ceph_debug: false
 
 ceph_mgr_count: 2
+# MGR daemons per host. Only for the single-node upgrade test, which needs a
+# standby MGR on its one host; leave it undefined on real clusters.
+# ceph_mgr_count_per_host: 2
+# Extra arguments for `cephadm bootstrap`, e.g. [--single-host-defaults] in CI.
+ceph_bootstrap_extra_args: []
 ceph_mds_count: 2
 ceph_monitoring_enabled: true
 # Prometheus memory grows with retained samples; keep history short on 8 GB nodes.

@@ -1,0 +1,79 @@
+---
+name: upgrade
+
+# A Ceph upgrade, rehearsed on a single-node cluster before it's done on the Pis
+# (see tests/integration/upgrade.sh). Too slow for every change: it runs when the
+# release pins or the upgrade code change, weekly, and by hand with any release
+# to upgrade from.
+on:
+  pull_request:
+    paths:
+      - inventory/group_vars/ceph/main.yml
+      - playbooks/upgrade-ceph.yml
+      - playbooks/select-admin.yml
+      - roles/ceph_prereqs/**
+      - roles/ceph_maintenance/**
+      - tests/integration/lib.sh
+      - tests/integration/upgrade.sh
+      - tests/integration/upgrade-vars.yml
+      - .github/workflows/upgrade.yml
+  push:
+    branches: [main]
+    paths:
+      - inventory/group_vars/ceph/main.yml
+      - playbooks/upgrade-ceph.yml
+      - playbooks/select-admin.yml
+      - roles/ceph_prereqs/**
+      - roles/ceph_maintenance/**
+      - tests/integration/lib.sh
+      - tests/integration/upgrade.sh
+      - tests/integration/upgrade-vars.yml
+      - .github/workflows/upgrade.yml
+  # Mondays: also catches changes elsewhere, e.g. in the ceph_cluster role.
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      from_version:
+        description: "Ceph release to upgrade from, e.g. 20.2.0 (default: the previous patch release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  single-node:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          # In a pull request, the release to upgrade from is the base branch's.
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          enable-cache: true
+      - name: Install the environment
+        run: make deps
+      - name: Run the upgrade test
+        run: tests/integration/upgrade.sh
+        env:
+          FROM_VERSION: ${{ inputs.from_version }}
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          sudo /usr/local/sbin/cephadm shell -- ceph status || true
+          sudo /usr/local/sbin/cephadm shell -- ceph health detail || true
+          sudo /usr/local/sbin/cephadm shell -- ceph orch upgrade status || true
+          sudo /usr/local/sbin/cephadm shell -- ceph versions || true
+          sudo /usr/local/sbin/cephadm shell -- ceph orch ps || true
+          sudo /usr/local/sbin/cephadm shell -- ceph log last 200 info cephadm || true
+          sudo /usr/local/sbin/cephadm ls --no-detail || true
+          df -h / || true
+          free -h || true
+          sudo journalctl --no-pager --since "-120min" --priority warning | tail -n 300 || true

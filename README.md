@@ -85,7 +85,7 @@ scripts/flash-os-disk.sh        Writes Ubuntu + cloud-init onto the OS disk
 scripts/copy-cloud-init.sh      Copies cloud-init onto a disk flashed on macOS (`make cloud-init-copy`)
 scripts/ceph-release-pins.sh    Prints the version pins for a Ceph release
 scripts/check-vault-encrypted.sh  Fails on a plain-text vault.yml (pre-commit, `make lint`)
-tests/                          Template rendering for `make test`, CI integration test
+tests/                          Template rendering for `make test`, CI integration and upgrade tests
 ```
 
 Principles:
@@ -550,7 +550,7 @@ Safeguards:
 | Change the dashboard password | In the dashboard, or `ceph dashboard ac-user-set-password admin -i <file>`. The vault value is only used at bootstrap |
 | Review the service specs    | `make specs` renders them into `build/specs/` without touching the cluster                           |
 | Preview a spec change       | `sudo cephadm shell --mount /etc/ceph/specs:/specs -- ceph orch apply -i /specs/cluster.yml --dry-run` |
-| Upgrade Ceph                | Check "Known Ceph bugs" under "Notes and pitfalls" first. `scripts/ceph-release-pins.sh <version>`, copy the three values into `group_vars/ceph/main.yml`, `make upgrade`. There's no way back: a cluster can't be downgraded once all daemons run the new version |
+| Upgrade Ceph                | Check "Known Ceph bugs" under "Notes and pitfalls" first. `scripts/ceph-release-pins.sh <version>`, copy the three values into `group_vars/ceph/main.yml`, open a pull request and wait for the upgrade workflow, then `make upgrade`. There's no way back: a cluster can't be downgraded once all daemons run the new version, and `make upgrade` refuses an older `ceph_version` |
 | Reboot a single node        | `make reboot ANSIBLE_ARGS="--limit ceph2"`                                                            |
 | Reboot after kernel updates | `make reboot`: requires a healthy cluster, sets `noout`, asks the orchestrator whether each node is safe to stop, reboots one node at a time, waits for recovery, always unsets `noout` |
 | Replace a failed OSD        | `ceph orch osd rm <id> --replace --zap`, swap disk; the OSD spec redeploys it                        |
@@ -567,7 +567,8 @@ kernel and library updates with only one node down at a time.
 
 ## Continuous integration
 
-Two workflows run on every push to `main` and every pull request:
+Two workflows run on every push to `main` and every pull request, a third one when
+the upgrade could be affected:
 
 * **lint:** `make lint`, `make test`, `make check-pins`, and a secret scan of the whole
   git history (gitleaks).
@@ -579,8 +580,22 @@ Two workflows run on every push to `main` and every pull request:
   system and the Kubernetes tenants. The test's overrides are in
   `tests/integration/vars.yml`.
 
+* **upgrade:** `tests/integration/upgrade.sh` rehearses `make upgrade` on a single-node
+  cluster with three OSDs and a standby MGR (`tests/integration/upgrade-vars.yml`). It
+  installs an older release, writes an RBD image with a snapshot and a CephFS
+  subvolume, runs `playbooks/upgrade-ceph.yml` to the release in the inventory, then
+  checks that every daemon runs it, the cluster is healthy, `require_osd_release` was
+  raised, the data reads back unchanged and the Kubernetes users still exist. It
+  converges the upgraded cluster (a second run must change nothing) and checks that a
+  downgrade is refused before anything is installed. It upgrades from the base branch's
+  release in a pull request that changes `ceph_version`, otherwise from the previous
+  patch release (20.2.5: 20.2.4). It runs when the pins or the upgrade code change,
+  every Monday, and by hand (Actions → upgrade → Run workflow) with any release to
+  upgrade from, e.g. to rehearse a jump to a new major release.
+
 CI can't cover the Raspberry Pi firmware, the netplan change on the USB adapter,
-reboots, upgrades, or anything that needs more than one node.
+reboots, or anything that needs more than one node, such as the order in which the
+upgrade moves through the nodes.
 
 ## Troubleshooting
 
@@ -631,6 +646,17 @@ Run the `ceph` commands in `sudo cephadm shell` on any node.
     only upgrade to a 21.x release whose release notes list it. On an affected version,
     `ceph config set mgr mgr_map_cache_enabled false` stops the leak, and `ceph mgr fail`
     frees what has already leaked.
+* **CephX cipher warnings after upgrading from before 20.2.5.** Since 20.2.4, Ceph warns
+  about keys that use the old `aes` cipher. An upgrade rotates the daemon keys to
+  `aes256k`, but leaves `aes` allowed for the client keys (`client.admin`, the
+  Kubernetes users), so the cluster reports `AUTH_INSECURE_KEYS_ALLOWED` and
+  `AUTH_INSECURE_KEYS_CREATABLE` afterwards. They clear once all client keys are rotated
+  and only `aes256k` is allowed (`ceph mon set auth_allowed_ciphers aes256k`); see
+  [Health checks](https://docs.ceph.com/en/latest/rados/operations/health-checks/) for
+  the order. Rotating a Kubernetes key means handing the new key to its cluster (see
+  "Day-2 operations"), so plan it as its own maintenance step. Whether a fresh install
+  of the pinned release has them shows in the integration workflow, whose health gate
+  fails on them. The upgrade test in CI accepts these two warnings and reports them.
 * **Alerts go nowhere by default.** Alertmanager only shows them in its UI and the
   dashboard. Set `ceph_alertmanager_webhook_urls` to get notified.
 * **Firewall:** nodes accept TCP on every port from the networks in

@@ -36,19 +36,14 @@
 # The dashboard password is only set here. Change it later in the dashboard.
 - name: Bootstrap cluster
   ansible.builtin.command:
-    argv:
-      - "{{ cephadm_path }}"
-      - --image
-      - "{{ ceph_image }}"
-      - bootstrap
-      - --mon-ip
-      - "{{ ansible_host }}"
-      - --skip-monitoring-stack
-      - --initial-dashboard-user
-      - "{{ ceph_dashboard_user }}"
-      - --initial-dashboard-password
-      - "{{ ceph_dashboard_password }}"
-      - --dashboard-password-noupdate
+    argv: >-
+      {{ [cephadm_path, '--image', ceph_image, 'bootstrap',
+          '--mon-ip', ansible_host,
+          '--skip-monitoring-stack',
+          '--initial-dashboard-user', ceph_dashboard_user,
+          '--initial-dashboard-password', ceph_dashboard_password,
+          '--dashboard-password-noupdate']
+         + ceph_bootstrap_extra_args }}
   when: ceph_cluster_fsids | length == 0
   changed_when: true
   no_log: "{{ not (ceph_debug | bool) }}"

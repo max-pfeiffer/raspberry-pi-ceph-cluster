@@ -3,9 +3,9 @@
 # Pin an exact release. To upgrade, print the values for a new release with
 # `scripts/ceph-release-pins.sh <version>`, update all three, then run `make upgrade`.
 ceph_version: "20.2.5"
-cephadm_sha256: "f494ef67601f5888d72dd26b4f8cc941cc86deac69300e8b81607878d051b516"
+cephadm_sha256: "4cc603527d44ad8e753e1ed8a8e65cdcc05584fed74d1407425e0ae17ae13f55"
 # Multi-arch image index digest of quay.io/ceph/ceph:v{{ ceph_version }}.
-ceph_image_digest: "sha256:c9e6ed4ac3fcf67b28f38358bb9619dee4d1dfb96ddd4b9b583eee316a15f04d"
+ceph_image_digest: "sha256:4337ac8ac81d40df136e5eac92ca53bb52360a5e039f3d1f7935e729eb5ef42c"
 ceph_image: "quay.io/ceph/ceph@{{ ceph_image_digest }}"
 
 # --- Tooling ----------------------------------------------------------------

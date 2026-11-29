@@ -3,6 +3,34 @@
 - name: Select admin node
   ansible.builtin.import_playbook: select-admin.yml
 
+# Before anything is installed: a downgrade would otherwise first put the older
+# cephadm and image on every node.
+- name: Refuse to downgrade Ceph
+  hosts: ceph_admin
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Read running versions before upgrading
+      ansible.builtin.command: "{{ ceph_shell }} ceph versions --format json"
+      register: _versions_before
+      changed_when: false
+      check_mode: false
+
+    # Ceph doesn't support downgrades: once all daemons run a release, the MONs
+    # store features that older daemons can't read.
+    - name: Refuse a ceph_version older than the running one
+      ansible.builtin.assert:
+        that: _running | select('version', ceph_version, '>') | list | length == 0
+        fail_msg: >-
+          The cluster runs Ceph {{ _running | join(', ') }}, which is newer than ceph_version
+          {{ ceph_version }}. Ceph can't be downgraded. Set ceph_version (and its pins) to the
+          running release or a newer one. Nothing was changed.
+        quiet: true
+      vars:
+        _running: >-
+          {{ (_versions_before.stdout | from_json).overall.keys()
+             | map('regex_search', '[0-9]+[.][0-9]+[.][0-9]+') | select | unique | list }}
+
 - name: Install matching cephadm on all nodes
   hosts: ceph
   become: true
@@ -44,11 +72,18 @@
         - name: Wait for upgrade to finish
           ansible.builtin.command: "{{ ceph_shell }} ceph orch upgrade status --format json"
           register: _upgrade
+          # Once the upgrade is done, the command prints "There are no upgrades in
+          # progress currently." instead of JSON, despite --format json.
           until: >-
             _upgrade.rc == 0
-            and (not (_upgrade.stdout | from_json).in_progress
-                 or (_upgrade.stdout | from_json).is_paused | default(false))
-          failed_when: _upgrade.rc == 0 and (_upgrade.stdout | from_json).is_paused | default(false)
+            and (_upgrade.stdout is search('no upgrades? in progress', ignorecase=true)
+                 or (_upgrade.stdout | trim is match('[{]')
+                     and (not (_upgrade.stdout | from_json).in_progress
+                          or (_upgrade.stdout | from_json).is_paused | default(false))))
+          failed_when: >-
+            _upgrade.rc == 0
+            and _upgrade.stdout | trim is match('[{]')
+            and (_upgrade.stdout | from_json).is_paused | default(false)
           retries: 180
           delay: 30
           changed_when: false

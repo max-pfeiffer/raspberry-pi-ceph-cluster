@@ -14,7 +14,11 @@ placement:
 service_type: mgr
 placement:
   label: mgr
+{% if ceph_mgr_count_per_host is defined %}
+  count_per_host: {{ ceph_mgr_count_per_host }}
+{% else %}
   count: {{ ceph_mgr_count }}
+{% endif %}
 ---
 service_type: crash
 placement:
