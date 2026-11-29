@@ -1,59 +1,20 @@
 #!/usr/bin/env bash
 # Integration test: runs the real playbooks against the machine it runs on and
 # builds a single-node Ceph cluster there. The OSD is a logical volume on a
-# loop device.
-#
-# Only for throwaway CI runners: it renames the host, enables the firewall,
-# installs packages and bootstraps Ceph. Refuses to run unless CI=true.
+# loop device. Only for throwaway CI runners (see lib.sh).
 #
 # Covered: base, ceph_prereqs and ceph_cluster roles, a second run that must
 # change nothing, check mode, and the health gate.
 # Also covered: the Kubernetes tenants (pools, quotas, subvolume groups, users),
 # and tearing one down: the confirmation (refused before any change), deleting it
 # with its volumes, creating it again.
-# Not covered: firmware, network (netplan), reboots, upgrades, more than one node.
+# Upgrades are covered by upgrade.sh.
+# Not covered: firmware, network (netplan), reboots, more than one node.
 set -euo pipefail
+# shellcheck source=tests/integration/lib.sh
+source "$(dirname "$0")/lib.sh"
 
-[[ ${CI:-} == true ]] || { echo "Refusing to run outside CI (it reconfigures this machine)." >&2; exit 1; }
-cd "$(dirname "$0")/../.."
-
-work=build/integration
-node=ceph1
-osd_vg=ci-osd
-
-group() { echo "::group::$*"; }
-endgroup() { echo "::endgroup::"; }
-playbook() {
-  uv run --no-sync ansible-playbook -i "$work/inventory/hosts.yml" -e @tests/integration/vars.yml "$@"
-}
-ceph() { sudo /usr/local/sbin/cephadm shell -- ceph "$@"; }
-rbd() { sudo /usr/local/sbin/cephadm shell -- rbd "$@"; }
-
-CI_NODE_IP=$(ip -4 route get 1.1.1.1 | awk '{ for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1) }')
-export CI_NODE_IP
-export ANSIBLE_FORCE_COLOR=true
-
-group "Prepare the runner (node IP $CI_NODE_IP)"
-sudo apt-get update -qq
-sudo apt-get install -y -qq lvm2 openssh-server
-# The base role sets the hostname; sudo must be able to resolve it right away.
-echo "$CI_NODE_IP $node.internal $node" | sudo tee -a /etc/hosts
-# cephadm manages the node over SSH as root, with its own key.
-echo "PermitRootLogin prohibit-password" | sudo tee /etc/ssh/sshd_config.d/00-integration.conf
-sudo systemctl restart ssh
-# The OSD "disk".
-sudo truncate -s 12G /var/tmp/ci-osd.img
-loop=$(sudo losetup --find --show /var/tmp/ci-osd.img)
-sudo pvcreate "$loop"
-sudo vgcreate "$osd_vg" "$loop"
-sudo lvcreate --extents 100%FREE --name data "$osd_vg"
-# The real group_vars with the test's own hosts.
-rm -rf "$work"
-mkdir -p "$work"
-cp -R inventory "$work/inventory"
-rm -rf "$work/inventory/host_vars" "$work/inventory/group_vars/all/vault.yml"
-cp tests/integration/hosts.yml "$work/inventory/hosts.yml"
-endgroup
+prepare_runner 1
 
 playbooks=(playbooks/10-base.yml playbooks/30-ceph-prereqs.yml playbooks/40-ceph-cluster.yml)
 
@@ -66,15 +27,8 @@ playbook tests/integration/health.yml
 endgroup
 
 group "Second run: must change nothing"
-# Without colors, so the recap line can be matched.
-ANSIBLE_FORCE_COLOR=false ANSIBLE_NOCOLOR=true playbook "${playbooks[@]}" | tee "$work/second-run.log"
+plain_playbook "${playbooks[@]}" | tee "$work/second-run.log"
 endgroup
-assert_unchanged() {
-  if ! grep -Eq "^$node +: ok=[0-9]+ +changed=0 +unreachable=0 +failed=0 " "$1"; then
-    echo "::error::$2 was not idempotent (see the changed tasks above)."
-    exit 1
-  fi
-}
 assert_unchanged "$work/second-run.log" "The second run"
 
 # The tenant tasks read `ceph auth ls`, which holds every key of the cluster.
@@ -121,11 +75,11 @@ tenants() { # The inventory's tenants, limited to the names given.
   local IFS=,
   echo "{\"ceph_k8s_clusters\": [${list[*]}]}"
 }
-plain_playbook() { ANSIBLE_FORCE_COLOR=false ANSIBLE_NOCOLOR=true playbook playbooks/40-ceph-cluster.yml "$@"; }
+converge() { plain_playbook playbooks/40-ceph-cluster.yml "$@"; }
 expect_refusal() { # $1: part of the expected message, the rest: playbook arguments
   local reason=$1
   shift
-  if plain_playbook "$@" | tee "$work/refused.log"; then
+  if converge "$@" | tee "$work/refused.log"; then
     echo "::error::The run should have been refused: $reason"
     exit 1
   fi
@@ -162,7 +116,7 @@ pool_exists k8s-test-rbd || { echo "::error::A refused run deleted k8s-test-rbd.
 endgroup
 
 group "Tearing down a tenant: the skip switch lets a repair run past the pending deletion"
-plain_playbook -e "$(tenants production)" -e ceph_k8s_skip_tenants=true | tee "$work/skipped.log"
+converge -e "$(tenants production)" -e ceph_k8s_skip_tenants=true | tee "$work/skipped.log"
 grep -qF "ceph_k8s_skip_tenants is set" "$work/skipped.log" \
   || { echo "::error::The skip switch was not reported."; exit 1; }
 for user in $(test_users); do
@@ -174,7 +128,7 @@ done
 endgroup
 
 group "Tearing down a tenant: deleted with its volumes once confirmed"
-plain_playbook -e "$(tenants production)" -e ceph_k8s_confirm_delete=test
+converge -e "$(tenants production)" -e ceph_k8s_confirm_delete=test
 for user in $(test_users); do
   ! user_exists "$user" || { echo "::error::$user was not removed."; exit 1; }
 done
@@ -194,12 +148,12 @@ done
 endgroup
 
 group "Tearing down a tenant: the next run changes nothing"
-plain_playbook -e "$(tenants production)" | tee "$work/after-delete.log"
+converge -e "$(tenants production)" | tee "$work/after-delete.log"
 assert_unchanged "$work/after-delete.log" "The run after deleting a tenant"
 endgroup
 
 group "Tearing down a tenant: created again when added back"
-plain_playbook -e "$(tenants production test)"
+converge -e "$(tenants production test)"
 for user in $(test_users); do
   user_exists "$user" || { echo "::error::$user was not created again."; exit 1; }
 done
