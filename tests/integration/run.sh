@@ -71,8 +71,11 @@ ceph mgr module ls --format json | jq -e '.enabled_modules | index("prometheus")
 # The orchestrator starts the exporters a little after the spec is applied.
 for port in 9100 9283 9926; do
   for _ in $(seq 30); do curl -fsS -o /dev/null "http://$CI_NODE_IP:$port/metrics" && break; sleep 10; done
-  curl -fsS "http://$CI_NODE_IP:$port/metrics" | grep -q '^[a-z_]' \
-    || { echo "::error::No metrics on port $port."; exit 1; }
+  # Read completely before searching: `curl | grep -q` fails under pipefail, because
+  # grep stops reading at the first match while curl is still writing.
+  metrics=$(curl -fsS "http://$CI_NODE_IP:$port/metrics") \
+    || { echo "::error::Port $port doesn't answer."; exit 1; }
+  grep -q '^[a-z_]' <<<"$metrics" || { echo "::error::No metrics on port $port."; exit 1; }
 done
 sudo ufw status | grep -qE '^9100,9283,9926/tcp +ALLOW +192\.168\.20\.0/24' \
   || { echo "::error::The firewall doesn't let the monitoring network reach the metrics ports."; sudo ufw status; exit 1; }
@@ -146,9 +149,7 @@ expect_refusal() { # $1: part of the expected message, the rest: playbook argume
     echo "::error::The run should have been refused: $reason"
     exit 1
   fi
-  # The output wraps long messages.
-  tr -s ' \n' '  ' <"$work/refused.log" | grep -qF "$reason" \
-    || { echo "::error::Refused, but not because: $reason"; exit 1; }
+  log_contains "$work/refused.log" "$reason" || { echo "::error::Refused, but not because: $reason"; exit 1; }
 }
 user_exists() { ceph auth get "$1" >/dev/null 2>&1; }
 pool_exists() { ceph osd pool ls --format json | jq -e --arg p "$1" 'index($p)' >/dev/null; }

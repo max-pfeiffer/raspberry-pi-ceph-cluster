@@ -113,7 +113,7 @@ if plain_playbook "${from_pins[@]}" playbooks/upgrade-ceph.yml | tee "$work/down
   echo "::error::The downgrade to $from was not refused."
   exit 1
 fi
-tr -s ' \n' '  ' <"$work/downgrade.log" | grep -qF "be downgraded. Set ceph_version" \
+log_contains "$work/downgrade.log" "be downgraded. Set ceph_version" \
   || { echo "::error::The downgrade failed, but not because it was refused."; exit 1; }
 [[ $(sha256sum /usr/local/sbin/cephadm) == "$cephadm_before" ]] \
   || { echo "::error::The refused downgrade replaced cephadm."; exit 1; }

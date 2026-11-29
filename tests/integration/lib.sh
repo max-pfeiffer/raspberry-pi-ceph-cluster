@@ -32,6 +32,15 @@ plain_playbook() { ANSIBLE_FORCE_COLOR=false ANSIBLE_NOCOLOR=true playbook "$@";
 ceph() { sudo /usr/local/sbin/cephadm shell -- ceph "$@"; }
 rbd() { sudo /usr/local/sbin/cephadm shell -- rbd "$@"; }
 
+# Whether a playbook log contains a message. Long messages wrap in the output, so
+# whitespace is collapsed first. Not with `| grep -q`: grep stops reading at the
+# first match, and under pipefail the writer then fails.
+log_contains() { # $1: log file, $2: text
+  local text
+  text=$(tr -s ' \n' '  ' <"$1")
+  [[ $text == *"$2"* ]]
+}
+
 assert_unchanged() { # $1: log of a playbook run, $2: what to call it in the error
   if ! grep -Eq "^$node +: ok=[0-9]+ +changed=0 +unreachable=0 +failed=0 " "$1"; then
     echo "::error::$2 was not idempotent (see the changed tasks above)."
