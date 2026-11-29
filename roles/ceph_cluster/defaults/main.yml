@@ -12,9 +12,23 @@ ceph_mgr_count: 2
 # Extra arguments for `cephadm bootstrap`, e.g. [--single-host-defaults] in CI.
 ceph_bootstrap_extra_args: []
 ceph_mds_count: 2
+# Metrics exporters: node-exporter (9100) and ceph-exporter (9926) on every node,
+# and the MGR's prometheus module (9283). An external Prometheus scrapes them.
+ceph_exporters_enabled: true
+# Prometheus, Grafana and Alertmanager on the cluster itself (on nodes labelled
+# monitoring). Off when an external Prometheus does the monitoring: it then
+# doesn't take memory from the Ceph daemons, and keeps working when a node is in
+# trouble. Set to false on a running cluster, the services have to be removed by
+# hand: `ceph orch rm prometheus` (and grafana, alertmanager).
 ceph_monitoring_enabled: true
 # Prometheus memory grows with retained samples; keep history short on 8 GB nodes.
 ceph_prometheus_retention_time: 7d
+# With external monitoring: the URLs the Ceph dashboard uses for its alerts page
+# and its embedded Grafana panels, e.g. "http://prometheus.example:9090".
+# Empty leaves the dashboard's setting alone.
+ceph_dashboard_prometheus_url: ""
+ceph_dashboard_alertmanager_url: ""
+ceph_dashboard_grafana_url: ""
 # Webhooks that receive alerts from Alertmanager, e.g. an ntfy or Slack bridge.
 # Without any, alerts are only visible in the dashboard and the Alertmanager UI.
 ceph_alertmanager_webhook_urls: []

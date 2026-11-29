@@ -32,7 +32,7 @@ placement:
 spec:
   data_devices: {{ osd.data_devices | to_json }}
 {% endfor %}
-{% if ceph_monitoring_enabled %}
+{% if ceph_exporters_enabled %}
 ---
 service_type: node-exporter
 placement:
@@ -41,6 +41,8 @@ placement:
 service_type: ceph-exporter
 placement:
   host_pattern: "*"
+{% endif %}
+{% if ceph_monitoring_enabled %}
 ---
 service_type: prometheus
 placement:

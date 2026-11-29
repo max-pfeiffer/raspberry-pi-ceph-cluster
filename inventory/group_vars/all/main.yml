@@ -34,3 +34,7 @@ firewall_allowed_networks:
 # monitoring. Clients on public_network are already allowed.
 firewall_ceph_client_networks:
   - 192.168.20.0/24  # Kubernetes clusters production and test
+# Networks of the external Prometheus: they may only reach the metrics ports
+# (node-exporter 9100, MGR 9283, ceph-exporter 9926).
+firewall_monitoring_networks:
+  - 192.168.20.0/24  # Monitoring on the Kubernetes clusters

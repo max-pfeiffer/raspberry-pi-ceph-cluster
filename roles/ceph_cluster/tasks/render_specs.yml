@@ -1,0 +1,18 @@
+---
+# Renders the service specs into {{ render_dir }}/specs on the controller, without
+# touching the cluster (playbooks/render-specs.yml). Through the role, so that its
+# defaults rank below the inventory, as in converge.yml.
+- name: Create output directory
+  ansible.builtin.file:
+    path: "{{ render_dir }}/specs"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+
+- name: Render service spec
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ render_dir }}/specs/{{ item }}"
+    mode: "0600"
+  loop: [cluster.yml, cephfs.yml]
+  delegate_to: localhost

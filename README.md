@@ -46,11 +46,13 @@ no separate cluster (replication) network.
   CephFS data pool with subvolume group, a quota on both, and its own Ceph users that can
   only reach these. Their keys exist only in Ceph and are never stored in a repo: copy
   them into your own secret store (see "Kubernetes clusters")
-* Monitoring stack (Prometheus with 7 days retention, Grafana, Alertmanager) only on
-  `ceph1`, node-exporter everywhere
+* Monitoring (Prometheus, Grafana, Alertmanager) runs on a Kubernetes cluster, not on the
+  Pis. The nodes run only the exporters: node-exporter, ceph-exporter and the MGR's
+  prometheus module (see "Monitoring")
 * Memory budget per 8 GB node: OSD 2.5 GiB, MON 1 GiB, MDS cache 1 GiB (see
-  `ceph_config` in `roles/ceph_cluster/defaults/main.yml`). MDS and monitoring are on
-  different nodes so no node runs every memory-hungry daemon at once.
+  `ceph_config` in `roles/ceph_cluster/defaults/main.yml`), with the MDS daemons only on
+  `ceph2` and `ceph3`. Compressed swap in RAM (zram) holds rarely used pages, and the
+  Ubuntu services a Ceph node doesn't need are off.
 * All three nodes have the `_admin` label, so `ceph` commands work on any node. If `ceph1`
   is down (or was re-flashed and is empty), playbooks automatically use another node
   that runs the cluster for cluster-wide commands.
@@ -85,6 +87,7 @@ scripts/flash-os-disk.sh        Writes Ubuntu + cloud-init onto the OS disk
 scripts/copy-cloud-init.sh      Copies cloud-init onto a disk flashed on macOS (`make cloud-init-copy`)
 scripts/ceph-release-pins.sh    Prints the version pins for a Ceph release
 scripts/check-vault-encrypted.sh  Fails on a plain-text vault.yml (pre-commit, `make lint`)
+monitoring/prometheus-rules.yml  Memory alert rules for the external Prometheus
 tests/                          Template rendering for `make test`, CI integration and upgrade tests
 ```
 
@@ -164,8 +167,8 @@ be taken back once it's pushed. Back it up with the vault password in your passw
 manager. If you want it versioned, do that in a private repo (`git add -f`); pre-commit
 and `make lint` then check that it's encrypted.
 
-`vault_ceph_grafana_password` is optional. If set, Grafana gets an admin user when it's
-first deployed; otherwise Grafana is read-only.
+`vault_ceph_grafana_password` is optional and only used with `ceph_monitoring_enabled: true`.
+If set, that Grafana gets an admin user when it's first deployed; otherwise it's read-only.
 
 ### 3. Review the inventory
 
@@ -178,7 +181,9 @@ ports; SSH is open to all. If your workstation isn't on `public_network`, add it
 to the list, e.g. `192.168.1.0/24`. The list replaces the role default, so keep
 `"{{ public_network }}"` in it, or the nodes can't reach each other. Networks of Ceph
 clients such as Kubernetes nodes go into `firewall_ceph_client_networks` instead: they
-only reach the Ceph ports (3300, 6789, 6800-7300), not the dashboard or monitoring.
+only reach the Ceph ports (3300, 6789, 6800-7300), not the dashboard or monitoring. The
+network of the external Prometheus goes into `firewall_monitoring_networks`: it only
+reaches the metrics ports (9100, 9283, 9926).
 
 **OSD disks from other vendors:** each entry in `ceph_osd_services` becomes one cephadm
 OSD service that picks up empty disks whose model contains its `model` string
@@ -353,9 +358,9 @@ sudo cephadm shell -- ceph fs status
 
 * Dashboard: <https://ceph1.internal:8443> (user `admin`, password from the vault). It
   runs on the active MGR; after a failover, `ceph mgr services` shows its current URL.
-* Grafana: <https://ceph1.internal:3000>
+* Grafana: on your external monitoring (see "Monitoring").
 
-Both use self-signed certificates, so the browser shows a warning. They're only
+The dashboard uses a self-signed certificate, so the browser shows a warning. It's only
 reachable from the networks in `firewall_allowed_networks` (step 3).
 
 Run `make site` a second time. It should finish with `changed=0` on all hosts.
@@ -536,6 +541,61 @@ Safeguards:
 | Every step skips what's already gone, so running the same command again completes a deletion that failed halfway | A half-deleted cluster |
 | Waits up to `ceph_k8s_purge_timeout` (30 min) for Ceph to purge the CephFS volumes before their pool leaves the file system, and says so when it runs out: run the same command again | Deleting a data pool that files still use |
 
+## Monitoring
+
+Prometheus, Grafana and Alertmanager don't run on the Pis (`ceph_monitoring_enabled:
+false`): they would take memory from the Ceph daemons, and monitoring that runs on the
+cluster it watches fails together with it. The nodes only run the exporters, which an
+external Prometheus scrapes. Here that's a Kubernetes cluster in `192.168.20.0/24`
+(`firewall_monitoring_networks`), which may reach exactly these ports:
+
+| Port | Exporter | Runs on |
+|---|---|---|
+| 9100 | node-exporter (memory, CPU, disks, network of the node) | every node |
+| 9926 | ceph-exporter (counters of the Ceph daemons on the node) | every node |
+| 9283 | MGR prometheus module (cluster health, pools, PGs, OSDs) | the 2 MGR nodes; the standby answers with no metrics |
+
+A scrape configuration for it:
+
+```yaml
+scrape_configs:
+  - job_name: ceph-node
+    static_configs:
+      - targets: [192.168.30.10:9100, 192.168.30.11:9100, 192.168.30.12:9100]
+  - job_name: ceph-exporter
+    honor_labels: true
+    static_configs:
+      - targets: [192.168.30.10:9926, 192.168.30.11:9926, 192.168.30.12:9926]
+  # All three nodes: the MGRs move between them. A node without a MGR refuses the
+  # connection, so its target is down.
+  - job_name: ceph-mgr
+    honor_labels: true
+    static_configs:
+      - targets: [192.168.30.10:9283, 192.168.30.11:9283, 192.168.30.12:9283]
+```
+
+Points to keep in mind:
+
+* **Ceph's dashboards and alerts:** the [ceph-mixin](https://github.com/ceph/ceph/tree/main/monitoring/ceph-mixin)
+  has the Grafana dashboards (`dashboards_out/`) and the alert rules
+  (`prometheus_alerts.yml`). Take them from the tag of `ceph_version` (e.g. `v20.2.5`),
+  and update them after `make upgrade`.
+* **Memory alerts:** load `monitoring/prometheus-rules.yml` as well. It warns about low
+  memory, memory that is steadily running out (a leak), out-of-memory kills, full zram
+  swap, and exporters that can't be scraped. Its expressions select the node-exporters
+  by `job="ceph-node"`, as in the configuration above.
+* **Notifications:** configure the receivers (e.g. ntfy) in your Alertmanager.
+  `ceph_alertmanager_webhook_urls` only applies to the on-cluster Alertmanager.
+* **Don't store the monitoring on Ceph:** with its data on a Ceph RBD or CephFS volume,
+  Prometheus fails together with Ceph, exactly when you need it. Give it local storage.
+* **The Ceph dashboard** shows alerts and embedded Grafana panels only if it knows the
+  URLs: set `ceph_dashboard_prometheus_url`, `ceph_dashboard_alertmanager_url` and
+  `ceph_dashboard_grafana_url` (in `inventory/group_vars/ceph/main.yml`), then `make ceph`.
+  Your browser must be able to reach the Grafana URL.
+
+To run the stack on the Pis again, set `ceph_monitoring_enabled: true`; it then runs on
+`ceph1` (label `monitoring`).
+
 ## Day-2 operations
 
 | Task                        | How                                                                                                  |
@@ -630,11 +690,18 @@ Run the `ceph` commands in `sudo cephadm shell` on any node.
   USB autosuspend is disabled for the RTL8156B via a udev rule to prevent link flaps.
   Use a blue USB 3 port. If the adapter fails, the node is offline: Ceph keeps serving
   from the other two nodes. Repair it through a keyboard and micro-HDMI console.
-* **Memory is tight.** The budget leaves little headroom on 8 GB, `osd_memory_target`
-  is a target rather than a hard limit, and the Ubuntu image has no swap. Watch
-  `ceph orch ps` and `free -h` after a few days of real load; if a node gets close to
-  the limit, lower `osd_memory_target` or the Prometheus retention before adding swap
-  (swapping Ceph daemons hurts more than it helps).
+* **Memory is tight.** The budget leaves little headroom on 8 GB, and `osd_memory_target`
+  is a target rather than a hard limit. Three things help without more RAM: the
+  monitoring runs elsewhere, the Ubuntu services a Ceph node doesn't need are off
+  (`base_disabled_units`, and cloud-init after the first boot), and rarely used pages
+  are compressed in RAM by zram (`base_zram_*` in `roles/base/defaults/main.yml`). zram
+  is swap without a disk: a page costs microseconds to read back and nothing is written
+  to the SSD, unlike swap on flash, which hurts Ceph more than it helps. `zramctl` shows
+  how much it holds (DATA) and the RAM that takes (COMPR); a changed zram configuration
+  takes effect with the next reboot (`make reboot`). Watch `ceph orch ps` and `free -h`
+  after a few days of real load, and let the alerts in `monitoring/prometheus-rules.yml`
+  warn you; if a node still gets close to the limit, lower `osd_memory_target` or
+  `mds_cache_memory_limit`.
 * **Known Ceph bugs.** Check these before choosing a version to install or upgrade to:
   * **Ceph 21.2.0: the active ceph-mgr leaks memory**
     ([tracker 81794](https://tracker.ceph.com/issues/81794)). Its map cache never frees
@@ -657,11 +724,12 @@ Run the `ceph` commands in `sudo cephadm shell` on any node.
   "Day-2 operations"), so plan it as its own maintenance step. Whether a fresh install
   of the pinned release has them shows in the integration workflow, whose health gate
   fails on them. The upgrade test in CI accepts these two warnings and reports them.
-* **Alerts go nowhere by default.** Alertmanager only shows them in its UI and the
-  dashboard. Set `ceph_alertmanager_webhook_urls` to get notified.
+* **Alerts only reach you through your Alertmanager.** Configure its receivers (see
+  "Monitoring"); without them, alerts only show in its UI.
 * **Firewall:** nodes accept TCP on every port from the networks in
   `firewall_allowed_networks` (`public_network` and the workstation LAN), the Ceph ports
-  from `firewall_ceph_client_networks` (the Kubernetes nodes), and SSH from anywhere;
+  from `firewall_ceph_client_networks` (the Kubernetes nodes), the metrics ports from
+  `firewall_monitoring_networks` (the external Prometheus), and SSH from anywhere;
   everything else is denied. The networks are the trust boundary: every
   device on them can reach all Ceph and monitoring ports.
 * **SSH is open to every network** that can route to the nodes (key-only logins). To

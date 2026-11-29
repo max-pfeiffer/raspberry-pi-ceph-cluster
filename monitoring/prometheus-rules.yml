@@ -1,0 +1,92 @@
+---
+# Alert rules for the external Prometheus that monitors the Ceph nodes (see
+# "Monitoring" in the README). They cover what Ceph's own rules (the ceph-mixin)
+# don't: memory on the 8 GB nodes, where an out-of-memory kill can stall an OSD.
+# Load this file next to the ceph-mixin rules, e.g. as the `spec` of a
+# PrometheusRule with the Prometheus Operator. Checked with `promtool check rules`
+# by `make test`.
+#
+# The expressions select the node-exporters by job="ceph-node", the job name of
+# the scrape configuration in the README. Change it here if yours differs.
+groups:
+  - name: ceph-node-memory
+    rules:
+      - alert: CephNodeMemoryLow
+        expr: >-
+          node_memory_MemAvailable_bytes{job="ceph-node"}
+          / node_memory_MemTotal_bytes{job="ceph-node"} < 0.10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Less than 10 % memory available on {{ $labels.instance }}"
+          description: >-
+            Ceph daemons on {{ $labels.instance }} are close to an out-of-memory kill.
+            Check `ceph orch ps` (column MEM USE) for the daemon that grew.
+
+      - alert: CephNodeMemoryCritical
+        expr: >-
+          node_memory_MemAvailable_bytes{job="ceph-node"}
+          / node_memory_MemTotal_bytes{job="ceph-node"} < 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Less than 5 % memory available on {{ $labels.instance }}"
+          description: >-
+            The kernel will soon kill a process on {{ $labels.instance }}. Free memory
+            now, e.g. with `ceph mgr fail` if the active MGR has grown.
+
+      # A slow leak, like the ceph-mgr leak of 21.2.0, long before it hurts.
+      - alert: CephNodeMemoryRunsOut
+        expr: >-
+          predict_linear(node_memory_MemAvailable_bytes{job="ceph-node"}[6h], 24 * 3600) < 0
+          and node_memory_MemAvailable_bytes{job="ceph-node"}
+              / node_memory_MemTotal_bytes{job="ceph-node"} < 0.30
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Memory on {{ $labels.instance }} will run out within a day"
+          description: >-
+            Available memory on {{ $labels.instance }} has been falling steadily for
+            hours, which points to a leak. Find the growing daemon with `ceph orch ps`.
+
+      - alert: CephNodeOOMKill
+        expr: increase(node_vmstat_oom_kill{job="ceph-node"}[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The kernel killed a process on {{ $labels.instance }} for memory"
+          description: >-
+            Find it with `journalctl -k | grep -i "out of memory"` on {{ $labels.instance }},
+            and check `ceph health detail` for a daemon that went down with it.
+
+      # zram holds rarely used pages compressed in RAM. Nearly full means the node
+      # is short of memory for real, not just of space for idle pages.
+      - alert: CephNodeZramFull
+        expr: >-
+          node_memory_SwapTotal_bytes{job="ceph-node"} > 0
+          and (1 - node_memory_SwapFree_bytes{job="ceph-node"}
+                   / node_memory_SwapTotal_bytes{job="ceph-node"}) > 0.75
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "zram swap on {{ $labels.instance }} is more than 75 % full"
+          description: >-
+            {{ $labels.instance }} keeps more than three quarters of its compressed swap in
+            use. Check `zramctl` and `ceph orch ps` on the node.
+
+  - name: ceph-node-scrape
+    rules:
+      - alert: CephNodeExporterDown
+        expr: up{job=~"ceph-node|ceph-exporter"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} on {{ $labels.instance }} can't be scraped"
+          description: >-
+            The node is down, or the firewall doesn't let Prometheus reach port 9100 or
+            9926 (firewall_monitoring_networks).

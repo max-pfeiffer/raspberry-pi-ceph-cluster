@@ -8,6 +8,9 @@
 # Also covered: the Kubernetes tenants (pools, quotas, subvolume groups, users),
 # and tearing one down: the confirmation (refused before any change), deleting it
 # with its volumes, creating it again.
+# Also covered: the exporters for the external monitoring (and no on-cluster
+# stack), the firewall rule for it, zram (if the runner's kernel has it), and the
+# disabled Ubuntu services.
 # Upgrades are covered by upgrade.sh.
 # Not covered: firmware, network (netplan), reboots, more than one node.
 set -euo pipefail
@@ -53,6 +56,41 @@ ceph fs ls --format json | jq -e '.[] | select(.name == "cephfs")' >/dev/null \
   || { echo "::error::File system cephfs is missing."; exit 1; }
 ceph orch ls --format json | jq -e '[.[].service_name] | index("osd.nvme") and index("mds.cephfs")' >/dev/null \
   || { echo "::error::Expected services osd.nvme and mds.cephfs."; exit 1; }
+endgroup
+
+group "Verify monitoring: exporters on the cluster, the stack elsewhere"
+services=$(ceph orch ls --format json | jq -r '[.[].service_name] | join(" ")')
+for service in node-exporter ceph-exporter; do
+  [[ " $services " == *" $service "* ]] || { echo "::error::Service $service is missing."; exit 1; }
+done
+for service in prometheus grafana alertmanager; do
+  [[ " $services " != *" $service "* ]] || { echo "::error::$service runs on the cluster."; exit 1; }
+done
+ceph mgr module ls --format json | jq -e '.enabled_modules | index("prometheus")' >/dev/null \
+  || { echo "::error::The MGR prometheus module is off."; exit 1; }
+# The orchestrator starts the exporters a little after the spec is applied.
+for port in 9100 9283 9926; do
+  for _ in $(seq 30); do curl -fsS -o /dev/null "http://$CI_NODE_IP:$port/metrics" && break; sleep 10; done
+  curl -fsS "http://$CI_NODE_IP:$port/metrics" | grep -q '^[a-z_]' \
+    || { echo "::error::No metrics on port $port."; exit 1; }
+done
+sudo ufw status | grep -qE '^9100,9283,9926/tcp +ALLOW +192\.168\.20\.0/24' \
+  || { echo "::error::The firewall doesn't let the monitoring network reach the metrics ports."; sudo ufw status; exit 1; }
+endgroup
+
+group "Verify the memory settings"
+if ((${#runner_args[@]} == 0)); then
+  swapon --show | grep -q '^/dev/zram0' || { echo "::error::zram swap is not active."; swapon --show; exit 1; }
+  [[ $(sysctl -n vm.swappiness) == 180 ]] || { echo "::error::vm.swappiness is not 180."; exit 1; }
+  zramctl
+fi
+for unit in snapd.service snapd.socket multipathd.service; do
+  ! systemctl is-enabled --quiet "$unit" 2>/dev/null || { echo "::error::$unit is still enabled."; exit 1; }
+done
+[[ -f /etc/cloud/cloud-init.disabled ]] || { echo "::error::cloud-init is not disabled."; exit 1; }
+endgroup
+
+group "Verify the Kubernetes tenants"
 for cluster in production test; do
   ceph osd pool ls detail --format json \
     | jq -e --arg p "k8s-$cluster-rbd" '.[] | select(.pool_name == $p) | (.application_metadata | has("rbd")) and .quota_max_bytes > 0' >/dev/null \

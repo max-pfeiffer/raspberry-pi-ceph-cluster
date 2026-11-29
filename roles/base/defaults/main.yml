@@ -16,6 +16,33 @@ base_unattended_reboot: false
 # One hour apart per node (ceph1 03:00, ceph2 04:00, ...), in the node's timezone.
 base_upgrade_time: "{{ '%02d:00' | format(3 + groups['ceph'].index(inventory_hostname)) }}"
 
+# --- Memory -------------------------------------------------------------------
+# Compressed swap in RAM (zram). Rarely used pages (standby MGR, idle Python
+# modules) are compressed, typically 2-3x, instead of the OOM killer ending a
+# daemon. No disk is involved. zram_size is the uncompressed capacity, not a
+# reservation: zram only uses the RAM its compressed pages need. Needs the
+# zram-generator of Ubuntu 24.04 (1.x, for the `ram / 2` size expression).
+base_zram_enabled: true
+base_zram_size: "ram / 2"
+base_zram_algorithm: zstd
+# Swap in RAM is cheap: prefer it over dropping file caches, and read pages back
+# one at a time (read-ahead only helps disks).
+base_zram_swappiness: 180
+base_zram_page_cluster: 0
+
+# Services of the Ubuntu server image that a Ceph node doesn't need; each costs
+# memory. Only units that exist are disabled. Remove an entry to keep it.
+base_disabled_units:
+  - snapd.service
+  - snapd.socket
+  - snapd.seeded.service
+  - multipathd.service
+  - multipathd.socket
+  - ModemManager.service
+  - udisks2.service
+# cloud-init is only needed for the first boot of a freshly flashed disk.
+base_disable_cloud_init: true
+
 firewall_enabled: true
 # Networks that may reach every TCP port: Ceph, dashboard and monitoring. The
 # trust boundary is the network, so there is no list of Ceph ports to maintain.
@@ -25,6 +52,10 @@ firewall_allowed_networks:
 # ports: MON (msgr2 3300, msgr1 6789) and OSD, MDS and MGR (6800-7300).
 firewall_ceph_client_networks: []
 firewall_ceph_client_ports: "3300,6789,6800:7300"
+# Networks of an external Prometheus: they may only reach the metrics ports of
+# node-exporter (9100), the MGR (9283) and ceph-exporter (9926).
+firewall_monitoring_networks: []
+firewall_monitoring_ports: "9100,9283,9926"
 # Sources allowed to reach SSH. The default is open, because narrowing it can
 # lock you out: make sure the list covers your workstation AND the cluster nodes
 # (cephadm connects between them), e.g. ["{{ public_network }}", 192.168.1.0/24].

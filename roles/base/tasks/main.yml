@@ -52,6 +52,101 @@
       $nrconf{override_rc}{qr(^ceph-)} = 0;
     mode: "0644"
 
+# --- Memory -------------------------------------------------------------------
+
+- name: Set up compressed swap in RAM (zram)
+  when: base_zram_enabled | bool
+  block:
+    - name: Check that the kernel provides zram
+      ansible.builtin.command: modinfo zram
+      register: _zram_module
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Refuse zram without kernel support
+      ansible.builtin.assert:
+        that: _zram_module.rc == 0
+        fail_msg: "This kernel has no zram module. Set base_zram_enabled: false."
+        quiet: true
+
+    - name: Install the zram generator
+      ansible.builtin.apt:
+        name: systemd-zram-generator
+        state: present
+
+    # A changed configuration takes effect with the next reboot (`make reboot`).
+    # Restarting the device now would swap every compressed page back into RAM,
+    # which under memory pressure is what this is meant to prevent.
+    - name: Configure zram swap
+      ansible.builtin.copy:
+        dest: /etc/systemd/zram-generator.conf
+        content: |
+          # Ansible managed
+          [zram0]
+          zram-size = {{ base_zram_size }}
+          compression-algorithm = {{ base_zram_algorithm }}
+          swap-priority = 100
+          host-memory-limit = none
+        mode: "0644"
+      register: _zram_conf
+
+    - name: Start zram swap
+      ansible.builtin.systemd_service:
+        name: dev-zram0.swap
+        state: started
+        daemon_reload: true
+      # In check mode the package and the unit may not exist yet.
+      when: not ansible_check_mode or _zram_conf is not changed
+
+- name: Remove the zram configuration (takes effect with the next reboot)
+  ansible.builtin.file:
+    path: /etc/systemd/zram-generator.conf
+    state: absent
+  when: not base_zram_enabled | bool
+
+- name: Tune swapping for zram
+  ansible.posix.sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/90-zram.conf
+    state: "{{ 'present' if base_zram_enabled | bool else 'absent' }}"
+    reload: true
+  loop:
+    - { name: vm.swappiness, value: "{{ base_zram_swappiness }}" }
+    - { name: vm.page-cluster, value: "{{ base_zram_page_cluster }}" }
+
+# service_facts doesn't list socket units, and snapd and multipathd are started
+# through their sockets.
+- name: List systemd unit files
+  ansible.builtin.command: systemctl list-unit-files --no-legend --plain  # noqa: command-instead-of-module
+  register: _unit_files
+  changed_when: false
+  check_mode: false
+
+# Only enabled units: static ones can't be disabled, and disabled ones are done.
+- name: Disable services a Ceph node doesn't need
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop: >-
+    {{ _unit_files.stdout_lines | map('split') | selectattr('1', 'in', ['enabled', 'enabled-runtime'])
+       | map('first') | select('in', base_disabled_units) | list }}
+
+- name: Keep cloud-init from running after the first boot
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud-init.disabled
+    content: "# Ansible managed: cloud-init only configures a freshly flashed disk.\n"
+    mode: "0644"
+  when: base_disable_cloud_init | bool
+
+- name: Let cloud-init run again
+  ansible.builtin.file:
+    path: /etc/cloud/cloud-init.disabled
+    state: absent
+  when: not base_disable_cloud_init | bool
+
 - name: Create apt-daily-upgrade timer drop-in directory
   ansible.builtin.file:
     path: /etc/systemd/system/apt-daily-upgrade.timer.d
@@ -106,6 +201,14 @@
         port: "{{ firewall_ceph_client_ports }}"
         proto: tcp
       loop: "{{ firewall_ceph_client_networks }}"
+
+    - name: Allow the metrics ports from monitoring networks
+      community.general.ufw:
+        rule: allow
+        src: "{{ item }}"
+        port: "{{ firewall_monitoring_ports }}"
+        proto: tcp
+      loop: "{{ firewall_monitoring_networks }}"
 
     - name: Enable firewall with default deny
       community.general.ufw:

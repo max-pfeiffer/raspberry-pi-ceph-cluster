@@ -1,3 +1,3 @@
 ---
-# Run the monitoring stack (Prometheus, Grafana, Alertmanager) on this node only.
+# Where the on-cluster monitoring stack runs, if ceph_monitoring_enabled is true.
 ceph_host_extra_labels: [monitoring]

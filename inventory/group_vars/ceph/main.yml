@@ -37,6 +37,11 @@ ceph_osd_services:
 ceph_host_labels: [_admin, mon, mgr, osd]
 ceph_host_extra_labels: []
 
+# --- Monitoring -------------------------------------------------------------
+# Prometheus, Grafana and Alertmanager run on a Kubernetes cluster, not on the
+# Pis: they scrape the exporters, which stay on (see "Monitoring" in the README).
+ceph_monitoring_enabled: false
+
 # --- Maintenance ------------------------------------------------------------
 # Health checks tolerated when waiting for a healthy cluster before/after a
 # disruptive change (firmware, network, reboots), e.g. [POOL_NO_REDUNDANCY].

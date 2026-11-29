@@ -16,9 +16,16 @@ playbook_args=()
 
 group() { echo "::group::$*"; }
 endgroup() { echo "::endgroup::"; }
+# The base role refuses zram without kernel support; GitHub's runner kernels may
+# not have the module.
+runner_args=()
+if ! modinfo zram >/dev/null 2>&1; then
+  echo "::notice::This runner's kernel has no zram module: zram is not tested."
+  runner_args=(-e base_zram_enabled=false)
+fi
 playbook() {
   uv run --no-sync ansible-playbook -i "$work/inventory/hosts.yml" -e @tests/integration/vars.yml \
-    "${playbook_args[@]}" "$@"
+    "${runner_args[@]}" "${playbook_args[@]}" "$@"
 }
 # Without colors, so the recap line can be matched.
 plain_playbook() { ANSIBLE_FORCE_COLOR=false ANSIBLE_NOCOLOR=true playbook "$@"; }
