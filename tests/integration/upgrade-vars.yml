@@ -1,8 +1,8 @@
 ---
 # Overrides of the upgrade test (tests/integration/upgrade.sh), on top of vars.yml.
 # cephadm upgrades one daemon at a time, and only once it's safe to stop it, so the
-# single node needs what three nodes have: a standby MGR to fail over to, and
-# enough OSDs that one can stop while the pools stay writable.
+# single node needs what three nodes have: a standby MGR to fail over to (set in
+# vars.yml), and enough OSDs that one can stop while the pools stay writable.
 
 # Replicas on different OSDs instead of hosts, pool size 2: set by cephadm before
 # the first pool exists.
@@ -10,9 +10,6 @@ ceph_bootstrap_extra_args: [--single-host-defaults]
 # Not vars.yml's pool size 1: an OSD of a pool without a second copy is never safe
 # to stop, and the upgrade would wait for it forever.
 ceph_config_extra: []
-
-# Active and standby MGR on the one host.
-ceph_mgr_count_per_host: 2
 
 ceph_osd_services:
   - service_id: nvme

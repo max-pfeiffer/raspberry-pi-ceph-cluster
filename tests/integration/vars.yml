@@ -6,7 +6,10 @@ vault_ceph_dashboard_password: integration-test-only
 
 # The single node runs everything.
 ceph_host_extra_labels: [monitoring, mds]
-ceph_mgr_count: 1
+# Active and standby MGR on the one host, as on three nodes: cephadm redeploys the
+# bootstrap MGR with the spec's container arguments (OOM score, memory limit) only
+# after failing over to a standby.
+ceph_mgr_count_per_host: 2
 ceph_mds_count: 1
 
 # The OSD is a logical volume on a loop device (created by run.sh), so there

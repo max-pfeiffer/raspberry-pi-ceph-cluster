@@ -29,6 +29,24 @@ group "Health gate"
 playbook tests/integration/health.yml
 endgroup
 
+# What the processes got from their containers, not only what the spec says.
+oom_score_adj() { # $1: process name
+  local pid
+  for pid in $(pgrep -x "$1"); do cat "/proc/$pid/oom_score_adj"; done | sort -u | paste -sd, -
+}
+
+# Bootstrap starts the first MGR without the spec's container arguments. cephadm
+# redeploys it in the background once the standby has taken over; wait for that
+# before the second run, so it doesn't fail over in the middle of it.
+group "Wait for the MGRs to run with their container arguments"
+for _ in $(seq 60); do
+  [[ $(pgrep -xc ceph-mgr) -eq 2 && $(oom_score_adj ceph-mgr) == 500 ]] && break
+  sleep 10
+done
+ceph orch ps --daemon-type mgr
+[[ $(pgrep -xc ceph-mgr) -eq 2 ]] || { echo "::error::Expected 2 MGRs, found $(pgrep -xc ceph-mgr)."; exit 1; }
+endgroup
+
 group "Second run: must change nothing"
 plain_playbook "${playbooks[@]}" | tee "$work/second-run.log"
 endgroup
@@ -91,11 +109,6 @@ for unit in snapd.service snapd.socket multipathd.service; do
   ! systemctl is-enabled --quiet "$unit" 2>/dev/null || { echo "::error::$unit is still enabled."; exit 1; }
 done
 [[ -f /etc/cloud/cloud-init.disabled ]] || { echo "::error::cloud-init is not disabled."; exit 1; }
-# What the processes got from their containers, not only what the spec says.
-oom_score_adj() { # $1: process name
-  local pid
-  for pid in $(pgrep -x "$1"); do cat "/proc/$pid/oom_score_adj"; done | sort -u | paste -sd, -
-}
 for expected in ceph-mon=-800 ceph-osd=-500 ceph-mds=-300 ceph-mgr=500; do
   actual=$(oom_score_adj "${expected%=*}")
   [[ $actual == "${expected#*=}" ]] \
@@ -111,11 +124,12 @@ cgroup_value() { # $1: pid, $2: file, e.g. memory.max; prints the first limit up
   done
   echo max
 }
-mgr_pid=$(pgrep -x ceph-mgr | head -1)
-[[ $(cgroup_value "$mgr_pid" memory.max) == $((1536 * 1024 * 1024)) ]] \
-  || { echo "::error::The MGR has no 1536 MiB memory limit ($(cgroup_value "$mgr_pid" memory.max))."; exit 1; }
-[[ $(cgroup_value "$mgr_pid" memory.swap.max) == $((512 * 1024 * 1024)) ]] \
-  || { echo "::error::The MGR has no 512 MiB swap limit ($(cgroup_value "$mgr_pid" memory.swap.max))."; exit 1; }
+for mgr_pid in $(pgrep -x ceph-mgr); do
+  [[ $(cgroup_value "$mgr_pid" memory.max) == $((1536 * 1024 * 1024)) ]] \
+    || { echo "::error::MGR $mgr_pid has no 1536 MiB memory limit ($(cgroup_value "$mgr_pid" memory.max))."; exit 1; }
+  [[ $(cgroup_value "$mgr_pid" memory.swap.max) == $((512 * 1024 * 1024)) ]] \
+    || { echo "::error::MGR $mgr_pid has no 512 MiB swap limit ($(cgroup_value "$mgr_pid" memory.swap.max))."; exit 1; }
+done
 endgroup
 
 group "Verify the Kubernetes tenants"
