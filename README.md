@@ -567,8 +567,11 @@ scrape_configs:
     static_configs:
       - targets: [192.168.30.10:9926, 192.168.30.11:9926, 192.168.30.12:9926]
   # All three nodes: the MGRs move between them. A node without a MGR refuses the
-  # connection, so its target is down.
+  # connection, so its target is down. Every scrape makes the active MGR collect
+  # the whole cluster state, which costs it memory and CPU (the 21.2.0 leak was
+  # here), so not more often than every 30 s.
   - job_name: ceph-mgr
+    scrape_interval: 30s
     honor_labels: true
     static_configs:
       - targets: [192.168.30.10:9283, 192.168.30.11:9283, 192.168.30.12:9283]
@@ -698,7 +701,10 @@ Run the `ceph` commands in `sudo cephadm shell` on any node.
   is swap without a disk: a page costs microseconds to read back and nothing is written
   to the SSD, unlike swap on flash, which hurts Ceph more than it helps. `zramctl` shows
   how much it holds (DATA) and the RAM that takes (COMPR); a changed zram configuration
-  takes effect with the next reboot (`make reboot`). Watch `ceph orch ps` and `free -h`
+  takes effect with the next reboot (`make reboot`). If a node still runs out, the kernel
+  kills the MGR first and the MON and OSD last (`ceph_oom_score_adj`), and a MGR that
+  grows past `ceph_mgr_memory_limit` (1.5 GiB) is restarted on its own while the standby
+  takes over. Watch `ceph orch ps` and `free -h`
   after a few days of real load, and let the alerts in `monitoring/prometheus-rules.yml`
   warn you; if a node still gets close to the limit, lower `osd_memory_target` or
   `mds_cache_memory_limit`.

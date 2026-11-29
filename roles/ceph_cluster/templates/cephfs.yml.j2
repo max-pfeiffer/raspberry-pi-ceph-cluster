@@ -6,4 +6,8 @@ service_id: {{ fs.name }}
 placement:
   label: mds
   count: {{ fs.mds_count | default(ceph_mds_count) }}
+{% if ceph_oom_score_adj.mds is defined %}
+extra_container_args:
+  - "--oom-score-adj={{ ceph_oom_score_adj.mds }}"
+{% endif %}
 {% endfor %}

@@ -12,6 +12,24 @@ ceph_mgr_count: 2
 # Extra arguments for `cephadm bootstrap`, e.g. [--single-host-defaults] in CI.
 ceph_bootstrap_extra_args: []
 ceph_mds_count: 2
+
+# Out-of-memory priorities of the Ceph daemons (podman --oom-score-adj, -1000 to
+# 1000). When a node runs out of memory, the kernel kills the process with the
+# highest score; without these, that's the OSD, as the largest process. MON and
+# OSD go last: losing them stalls I/O. The MGR goes first: it restarts within
+# seconds, and the standby takes over meanwhile. Remove an entry to keep the
+# kernel's default for that daemon.
+ceph_oom_score_adj:
+  mon: -800
+  osd: -500
+  mds: -300
+  mgr: 500
+# Hard memory limit of each MGR container. A leaking MGR (like the one in 21.2.0)
+# is restarted when it reaches it, instead of growing until the kernel kills
+# another daemon. Normal use is a few hundred MiB. The second value is memory plus
+# swap: up to 512 MiB of idle MGR pages may go to zram. Empty disables the limit.
+ceph_mgr_memory_limit: 1536m
+ceph_mgr_memory_swap_limit: 2g
 # Metrics exporters: node-exporter (9100) and ceph-exporter (9926) on every node,
 # and the MGR's prometheus module (9283). An external Prometheus scrapes them.
 ceph_exporters_enabled: true
