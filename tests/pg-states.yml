@@ -1,0 +1,37 @@
+---
+# Checks which placement group states the health gate of the maintenance playbooks
+# counts as clean (ceph_maintenance_clean_pg_state). Run by `make test`.
+- name: Check the clean PG states of the health gate
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../roles/ceph_maintenance/defaults/main.yml
+  vars:
+    clean:
+      - active+clean
+      - active+clean+scrubbing
+      - active+clean+scrubbing+deep
+      - active+clean+snaptrim
+      - active+clean+snaptrim_wait
+    not_clean:
+      - active
+      - active+clean+remapped
+      - active+clean+laggy
+      - active+clean+inconsistent
+      - active+clean+scrubbing+deep+inconsistent+repair
+      - active+undersized+degraded
+      - active+recovering+degraded
+      - active+remapped+backfilling
+      - peering
+      - inactive
+  tasks:
+    - name: Ensure the clean states pass and the others don't
+      ansible.builtin.assert:
+        that:
+          - clean | reject('match', ceph_maintenance_clean_pg_state) | list | length == 0
+          - not_clean | select('match', ceph_maintenance_clean_pg_state) | list | length == 0
+        fail_msg: >-
+          Counted as not clean: {{ clean | reject('match', ceph_maintenance_clean_pg_state) | list }}.
+          Counted as clean: {{ not_clean | select('match', ceph_maintenance_clean_pg_state) | list }}.
+        quiet: true

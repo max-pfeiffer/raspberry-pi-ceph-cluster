@@ -64,13 +64,14 @@ TEST_PLAYBOOK := $(RUN) ansible-playbook -i $(TEST_DIR)/inventory/hosts.yml $(TE
 # The validators only exist on Linux. Locally they're skipped when missing; CI must have them.
 SKIP_OR_FAIL = if [ -n "$${CI:-}" ]; then echo "$(1) is required in CI" >&2; exit 1; else echo "$(1) not installed, skipping its checks"; fi
 
-test: $(DEPS) ## Syntax-check all playbooks, render and validate cloud-init files, netplan and service specs (needs no vault password)
+test: $(DEPS) ## Syntax-check all playbooks, render and validate cloud-init files, netplan and service specs, check the quota guards and the health gate (needs no vault password)
 	rm -rf $(TEST_DIR)
 	mkdir -p $(TEST_DIR)
 	cp -R inventory $(TEST_DIR)/inventory
 	rm -f $(TEST_DIR)/$(VAULT_FILE)
 	for playbook in playbooks/*.yml tests/*.yml tests/integration/health.yml; do $(TEST_PLAYBOOK) --syntax-check "$$playbook"; done
 	$(TEST_PLAYBOOK) playbooks/render-cloud-init.yml playbooks/render-specs.yml tests/render-netplan.yml
+	$(TEST_PLAYBOOK) tests/k8s-quotas.yml tests/pg-states.yml
 	$(RUN) python -c 'import sys, yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]' $(TEST_DIR)/cloud-init/*/* $(TEST_DIR)/specs/*
 	@if command -v cloud-init >/dev/null; then \
 	  for d in $(TEST_DIR)/cloud-init/*; do \

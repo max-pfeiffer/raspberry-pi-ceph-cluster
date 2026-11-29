@@ -5,8 +5,15 @@
 ceph_maintenance_peers: "{{ groups['ceph'] | difference([inventory_hostname]) + [inventory_hostname] }}"
 # Health checks that don't count as unhealthy (see also inventory group_vars).
 ceph_maintenance_allowed_checks: "{{ ceph_health_allowed_checks }}"
+# Health checks that never block maintenance: scrubs running late. On these
+# nodes a deep scrub of a 1 TB OSD takes hours, so they lag now and then.
+ceph_maintenance_ignored_checks: [PG_NOT_SCRUBBED, PG_NOT_DEEP_SCRUBBED]
 # Also require all placement groups to be active+clean. Health checks alone can
 # lag for a few seconds right after an OSD rejoins.
 ceph_maintenance_require_clean_pgs: true
+# States that count as active+clean: also while the PG is being scrubbed or its
+# snapshots trimmed, which happens all the time on a healthy cluster. Not
+# remapped, degraded, laggy and the like.
+ceph_maintenance_clean_pg_state: '^active[+]clean([+](scrubbing|deep|snaptrim|snaptrim_wait))*$'
 ceph_maintenance_retries: 90
 ceph_maintenance_delay: 20

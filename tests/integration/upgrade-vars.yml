@@ -17,3 +17,8 @@ ceph_osd_services:
   - service_id: nvme
     data_devices:
       paths: [/dev/ci-osd/data0, /dev/ci-osd/data1, /dev/ci-osd/data2]
+
+# Three 4 GiB OSDs at pool size 2 hold quotas of about 5.1 GiB up to the nearfull
+# ratio; the 1 GiB quotas of vars.yml claim 5.2 GiB (the CephFS data pools' quotas
+# are 1.1 GiB). Nothing is written near that much, so overcommitting is harmless.
+ceph_k8s_quota_overcommit: 1.25

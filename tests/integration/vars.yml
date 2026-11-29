@@ -31,3 +31,10 @@ ceph_config_extra:
 
 # A single MDS has no standby, and runners have little free disk space.
 ceph_health_allowed_checks: [MDS_INSUFFICIENT_STANDBY, MON_DISK_LOW]
+
+# The inventory's tenants with 1 GiB quotas: their real quotas (hundreds of GiB)
+# don't fit the runner's 12 GiB OSD, and the capacity check would refuse them.
+ceph_k8s_clusters:
+  - { name: production, rbd_quota_gib: 1, cephfs_quota_gib: 1 }
+  - { name: test, rbd_quota_gib: 1, cephfs_quota_gib: 1 }
+  - { name: core-services, rbd_quota_gib: 1 }

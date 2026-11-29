@@ -5,9 +5,11 @@
 #
 # Covered: base, ceph_prereqs and ceph_cluster roles, a second run that must
 # change nothing, check mode, and the health gate.
-# Also covered: the Kubernetes tenants (pools, quotas, subvolume groups, users),
-# one with RBD only, refusing to take CephFS away from a tenant, and tearing one down: the confirmation (refused before any change), deleting it
-# with its volumes, creating it again.
+# Also covered: the Kubernetes tenants (pools, quotas, target sizes, subvolume
+# groups, users), one with RBD only, refusing to take CephFS away from a tenant,
+# tearing one down: the confirmation (refused before any change), deleting it
+# with its volumes, creating it again; and resizing quotas: growing, shrinking,
+# refusing to shrink below the stored data or to exceed the capacity.
 # Also covered: the exporters for the external monitoring (and no on-cluster
 # stack), the firewall rule for it, zram (if the runner's kernel has it), and the
 # disabled Ubuntu services.
@@ -145,9 +147,18 @@ for cluster in production test; do
       || { echo "::error::User client.k8s-$cluster-$role is missing."; exit 1; }
   done
 done
+# The CephFS data pools have a quota too, 1.1 times the subvolume group's, and
+# every pool has its quota as the target size.
+ceph osd pool ls detail --format json \
+  | jq -e '[.[] | select(.pool_name | test("^k8s-(production|test)-cephfs-data$"))]
+           | length == 2 and all(.quota_max_bytes == 1181116006 and .options.target_size_bytes == 1073741824)' >/dev/null \
+  || { echo "::error::The CephFS data pools have the wrong quota or target size."; ceph osd pool ls detail; exit 1; }
+ceph osd pool ls detail --format json \
+  | jq -e '[.[] | select(.pool_name | test("^k8s-.*-rbd$"))] | length == 3 and all(.options.target_size_bytes == 1073741824)' >/dev/null \
+  || { echo "::error::The RBD pools of the tenants have the wrong target size."; ceph osd pool ls detail; exit 1; }
 # core-services has RBD only.
 ceph osd pool ls detail --format json \
-  | jq -e '.[] | select(.pool_name == "k8s-core-services-rbd") | (.application_metadata | has("rbd")) and .quota_max_bytes == 107374182400' >/dev/null \
+  | jq -e '.[] | select(.pool_name == "k8s-core-services-rbd") | (.application_metadata | has("rbd")) and .quota_max_bytes == 1073741824' >/dev/null \
   || { echo "::error::Pool k8s-core-services-rbd is missing, not initialized or has the wrong quota."; exit 1; }
 for role in rbd-provisioner rbd-node; do
   ceph auth get "client.k8s-core-services-$role" >/dev/null 2>&1 \
@@ -165,13 +176,18 @@ endgroup
 
 # --- Tearing down a Kubernetes tenant -------------------------------------------
 
-tenants() { # The inventory's tenants, limited to the names given; <name>:rbd for RBD only.
-  local list=() name
-  for name in "$@"; do
-    case $name in
-      *:rbd) list+=("{\"name\": \"${name%:rbd}\", \"rbd_quota_gib\": 100}") ;;
-      *) list+=("{\"name\": \"$name\", \"rbd_quota_gib\": 200, \"cephfs_quota_gib\": 100}") ;;
-    esac
+# The tenants as extra vars for ceph_k8s_clusters, each given as <name> (1 GiB for
+# RBD and for CephFS, as in vars.yml), <name>:rbd (RBD only, 1 GiB) or
+# <name>:<RBD GiB>:<CephFS GiB>.
+tenants() {
+  local list=() spec name rbd cephfs
+  for spec in "$@"; do
+    IFS=: read -r name rbd cephfs <<<"$spec"
+    if [[ $rbd == rbd ]]; then
+      list+=("{\"name\": \"$name\", \"rbd_quota_gib\": 1}")
+    else
+      list+=("{\"name\": \"$name\", \"rbd_quota_gib\": ${rbd:-1}, \"cephfs_quota_gib\": ${cephfs:-1}}")
+    fi
   done
   local IFS=,
   echo "{\"ceph_k8s_clusters\": [${list[*]}]}"
@@ -265,6 +281,68 @@ for user in $(test_users); do
 done
 ceph fs subvolume ls cephfs --group_name k8s-test --format json | jq -e 'length == 0' >/dev/null \
   || { echo "::error::The new k8s-test is not empty."; exit 1; }
+endgroup
+
+# --- Resizing a Kubernetes tenant's quotas ----------------------------------------
+
+gib=1073741824
+pool_field() { # $1: pool, $2: jq expression on its entry in `ceph osd pool ls detail`
+  ceph osd pool ls detail --format json | jq -r --arg p "$1" ".[] | select(.pool_name == \$p) | $2"
+}
+group_quota() { ceph fs subvolumegroup info cephfs "$1" | jq -r .bytes_quota; }
+expect_quotas() { # $1: RBD quota, $2: CephFS quota, both in GiB, of tenant production
+  local rbd=$(($1 * gib)) cephfs=$(($2 * gib)) cephfs_pool
+  cephfs_pool=$(jq -n "$cephfs * 1.1 | round")
+  [[ $(pool_field k8s-production-rbd .quota_max_bytes) == "$rbd" ]] \
+    || { echo "::error::k8s-production-rbd has quota $(pool_field k8s-production-rbd .quota_max_bytes), expected $rbd."; exit 1; }
+  [[ $(pool_field k8s-production-rbd .options.target_size_bytes) == "$rbd" ]] \
+    || { echo "::error::k8s-production-rbd has the wrong target size."; exit 1; }
+  [[ $(group_quota k8s-production) == "$cephfs" ]] \
+    || { echo "::error::k8s-production has quota $(group_quota k8s-production), expected $cephfs."; exit 1; }
+  [[ $(pool_field k8s-production-cephfs-data .quota_max_bytes) == "$cephfs_pool" ]] \
+    || { echo "::error::k8s-production-cephfs-data has quota $(pool_field k8s-production-cephfs-data .quota_max_bytes), expected $cephfs_pool."; exit 1; }
+  [[ $(pool_field k8s-production-cephfs-data .options.target_size_bytes) == "$cephfs" ]] \
+    || { echo "::error::k8s-production-cephfs-data has the wrong target size."; exit 1; }
+}
+
+group "Resizing quotas: growing"
+converge -e "$(tenants production:3:2 test core-services:rbd)"
+expect_quotas 3 2
+endgroup
+
+group "Resizing quotas: refused below the stored data"
+# 1 GiB in the RBD pool, as volumes of a Kubernetes cluster would hold.
+rbd create k8s-production-rbd/csi-vol-fill --size 2G
+rbd bench --io-type write --io-pattern seq --io-size 4M --io-total 1G k8s-production-rbd/csi-vol-fill >/dev/null
+# The pool statistics follow a few seconds later.
+for _ in $(seq 30); do
+  stored=$(ceph df detail --format json | jq '.pools[] | select(.name == "k8s-production-rbd") | .stats.stored')
+  ((stored >= gib)) && break
+  sleep 5
+done
+((stored >= gib)) || { echo "::error::k8s-production-rbd shows only $stored bytes stored after writing 1 GiB."; exit 1; }
+# 1 GiB is below 1 GiB stored plus the headroom of 10 %. Refused before the first change.
+expect_refusal "production: pool k8s-production-rbd from 3.00 GiB to 1.00 GiB" \
+  -e "$(tenants production:1:2 test core-services:rbd)" -e "$canary"
+[[ $(ceph config get mgr mgr_stats_period) != 7 ]] \
+  || { echo "::error::The run refused for its quota changed the configuration before refusing."; exit 1; }
+expect_quotas 3 2
+endgroup
+
+group "Resizing quotas: shrinking above the stored data"
+converge -e "$(tenants production:2:1 test core-services:rbd)"
+expect_quotas 2 1
+endgroup
+
+group "Resizing quotas: refused beyond the capacity"
+# 20 GiB of quotas on a 12 GiB OSD.
+expect_refusal "The quotas in ceph_k8s_clusters add up to" -e "$(tenants production:20:1 test core-services:rbd)"
+expect_quotas 2 1
+endgroup
+
+group "Resizing quotas: the next run changes nothing"
+converge -e "$(tenants production:2:1 test core-services:rbd)" | tee "$work/after-resize.log"
+assert_unchanged "$work/after-resize.log" "The run after resizing quotas"
 endgroup
 
 echo "Integration test passed."

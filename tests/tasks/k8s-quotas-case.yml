@@ -1,0 +1,66 @@
+---
+# One case of tests/k8s-quotas.yml: builds the cluster state of `case` in the form
+# k8s_tenants_plan.yml reads it from Ceph, runs the quota checks on it and compares
+# the outcome with case.expect ('ok', or a part of the expected refusal).
+- name: "Run the quota checks: {{ case.name }}"
+  block:
+    - name: "Build the cluster state: {{ case.name }}"
+      ansible.builtin.set_fact:
+        _k8s_tenants: >-
+          {{ lookup('ansible.builtin.template', playbook_dir ~ '/../roles/ceph_cluster/templates/k8s-tenants.yml.j2',
+                    template_vars={'ceph_k8s_clusters': case.clusters, '_k8s_metadata_pool': 'cephfs.cephfs.meta'})
+             | from_yaml }}
+        _k8s_pools_before:
+          stdout: >-
+            {%- set out = [] -%}
+            {%- for p in case.pools | default([]) -%}
+            {%-   set _ = out.append({'pool_name': p.name, 'size': p.size | default(3),
+                                      'quota_max_bytes': (p.quota_gib | default(0) * 1073741824) | int}) -%}
+            {%- endfor -%}
+            {{ out | to_json }}
+        _k8s_df:
+          stdout: >-
+            {%- set out = [] -%}
+            {%- for p in case.pools | default([]) -%}
+            {%-   set _ = out.append({'name': p.name, 'stats': {'stored': (p.stored_gib | default(0) * 1073741824) | int}}) -%}
+            {%- endfor -%}
+            {{ {'pools': out} | to_json }}
+        _k8s_group_info_before:
+          results: >-
+            {%- set out = [] -%}
+            {%- for g in case.groups | default([]) -%}
+            {%-   set quota = (g.quota_gib * 1073741824) | int if g.quota_gib is defined else 'infinite' -%}
+            {%-   set _ = out.append({'item': {'cephfs_group': g.name},
+                                      'stdout': {'bytes_quota': quota,
+                                                 'bytes_used': (g.used_gib | default(0) * 1073741824) | int} | to_json}) -%}
+            {%- endfor -%}
+            {{ out }}
+        _k8s_capacity:
+          stdout_lines:
+            - "{{ {'nodes': case.osds | map('community.general.dict_kv', 'crush_weight') | map('combine', {'type': 'osd'}) | list} | to_json }}"
+            - "{{ {'nearfull_ratio': 0.85} | to_json }}"
+            - "{{ case.default_size | default(3) | string }}"
+
+    - name: "Check the quotas: {{ case.name }}"
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/ceph_cluster/tasks/k8s_tenants_quotas.yml"
+      vars:
+        ceph_k8s_quota_headroom: "{{ case.headroom | default(_defaults.headroom) }}"
+        ceph_k8s_quota_overcommit: "{{ case.overcommit | default(_defaults.overcommit) }}"
+
+    - name: "Record the outcome: {{ case.name }}"
+      ansible.builtin.set_fact:
+        _case_outcome: ok
+  rescue:
+    - name: "Record the refusal: {{ case.name }}"
+      ansible.builtin.set_fact:
+        _case_outcome: "{{ ansible_failed_result.msg }}"
+
+- name: "Compare with the expected outcome: {{ case.name }}"
+  ansible.builtin.assert:
+    that:
+      - (_case_outcome == 'ok') if case.expect == 'ok' else (case.expect in _case_outcome)
+      - case.changes is not defined or _k8s_quota_changes == case.changes
+    fail_msg: >-
+      {{ case.name }}: expected {{ case.expect }}{{ (' with changes ' ~ case.changes) if case.changes is defined else '' }},
+      got: {{ _case_outcome }}{{ (' with changes ' ~ _k8s_quota_changes) if _k8s_quota_changes is defined else '' }}
+    quiet: true

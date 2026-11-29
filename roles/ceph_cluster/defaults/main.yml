@@ -94,7 +94,22 @@ ceph_k8s_read_timeout: 120
 # answer: `make ceph ANSIBLE_ARGS="-e ceph_k8s_skip_tenants=true"`. Only for one
 # run: deliberately not defined here, and no file may set it (`make lint`).
 ceph_k8s_filesystem: "{{ ceph_filesystems[0].name }}"
+# Quota of a tenant's CephFS data pool, relative to its cephfs_quota_gib. Above
+# 1, so the subvolume group's quota is what clients normally hit; the pool quota
+# only stops writes that bypass CephFS (a client with the node key can write into
+# the pool directly).
+ceph_k8s_cephfs_pool_quota_ratio: 1.1
+# A quota may only shrink to the data stored under it plus this share: shrinking
+# to 100 GiB with 95 GiB stored is refused at 0.1 (it needs 104.5 GiB). Ceph would
+# accept a quota below the stored data and then block every write of the tenant.
+ceph_k8s_quota_headroom: 0.1
+# Share of the cluster's capacity that all tenant quotas together may claim,
+# counted with their replicas and up to the nearfull ratio (85 %). 1 means the
+# quotas fit even when every tenant is full; above 1 overcommits knowingly.
+ceph_k8s_quota_overcommit: 1.0
 # Initial PGs of each tenant pool. With 3 OSDs, every OSD holds a copy of every
 # PG and refuses new pools above mon_max_pg_per_osd (250), so the pools start
-# small; the autoscaler grows them with their data.
+# small. Each pool's target_size_bytes is its quota, so the autoscaler sizes its
+# PGs for the data to come while the pool is still empty, not by splitting PGs
+# under load once the data is there.
 ceph_k8s_pool_pg_num: 16

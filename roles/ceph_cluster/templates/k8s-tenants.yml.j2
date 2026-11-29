@@ -2,7 +2,11 @@
    names of the pools, subvolume group and RADOS namespace, quotas in bytes, and
    the Ceph users with their caps. Caps follow ceph-csi's docs/capabilities.md,
    narrowed to the tenant's pools, namespace and path. A tenant without
-   cephfs_quota_gib gets only RBD: no CephFS pool, group, namespace or users. #}
+   cephfs_quota_gib gets only RBD: no CephFS pool, group, namespace or users.
+   `pools` holds each pool's quota and the target size the autoscaler sizes its
+   PGs for. The CephFS data pool's quota sits a little above the subvolume
+   group's: the group quota is what CephFS clients see, the pool quota stops a
+   client that writes into the pool directly, past CephFS and its quota. #}
 {% set fs = ceph_k8s_filesystem %}
 {% for cluster in ceph_k8s_clusters %}
 {%   set tenant = 'k8s-' ~ cluster.name %}
@@ -17,6 +21,15 @@
   cephfs_group: {{ tenant | to_json }}
 {%   if cephfs %}
   cephfs_quota_bytes: {{ (cluster.cephfs_quota_gib * 1073741824) | int }}
+{%   endif %}
+  pools:
+    - name: {{ rbd_pool | to_json }}
+      quota_bytes: {{ (cluster.rbd_quota_gib * 1073741824) | int }}
+      target_size_bytes: {{ (cluster.rbd_quota_gib * 1073741824) | int }}
+{%   if cephfs %}
+    - name: {{ cephfs_data_pool | to_json }}
+      quota_bytes: {{ (cluster.cephfs_quota_gib * 1073741824 * (ceph_k8s_cephfs_pool_quota_ratio | float)) | round | int }}
+      target_size_bytes: {{ (cluster.cephfs_quota_gib * 1073741824) | int }}
 {%   endif %}
   # ceph-csi keeps its CephFS volume journal in the metadata pool.
   cephfs_rados_namespace: {{ tenant | to_json }}

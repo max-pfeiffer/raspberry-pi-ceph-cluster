@@ -1,0 +1,131 @@
+---
+# Checks the quotas in ceph_k8s_clusters against the cluster before anything is
+# changed. Ceph itself accepts any quota, and both mistakes below only show later:
+# * A quota below the data stored under it blocks every write of the tenant.
+#   A quota may shrink only while it stays above the stored data plus
+#   ceph_k8s_quota_headroom.
+# * Quotas that add up to more than the cluster holds stop guarding anything: the
+#   cluster fills up for all tenants before any one of them hits its quota.
+# Part of k8s_tenants_plan.yml, which reads the cluster into the registered
+# variables used here. tests/k8s-quotas.yml runs it on sample data.
+
+- name: Validate the quota settings
+  ansible.builtin.assert:
+    that:
+      - ceph_k8s_cephfs_pool_quota_ratio | float >= 1
+      - ceph_k8s_quota_headroom | float >= 0
+      - ceph_k8s_quota_overcommit | float > 0
+    fail_msg: >-
+      Needed: ceph_k8s_cephfs_pool_quota_ratio of at least 1 (now {{ ceph_k8s_cephfs_pool_quota_ratio }}),
+      ceph_k8s_quota_headroom of at least 0 (now {{ ceph_k8s_quota_headroom }}) and
+      ceph_k8s_quota_overcommit above 0 (now {{ ceph_k8s_quota_overcommit }}).
+    quiet: true
+
+# Every quota of every tenant: what it limits, its quota on the cluster now (none
+# for no quota, or one not created yet), the new one, the data stored under it,
+# and the replicas the quota costs in raw capacity (0 for the subvolume group,
+# whose data is in the CephFS data pool and counted there).
+- name: Plan the quotas of the Kubernetes tenants
+  ansible.builtin.set_fact:
+    _k8s_quota_plan: >-
+      {%- set pools = _k8s_pools_before.stdout | from_json -%}
+      {%- set stats = (_k8s_df.stdout | from_json).pools -%}
+      {%- set default_size = _k8s_capacity.stdout_lines[2] | int -%}
+      {%- set group_info = _k8s_group_info_before.results | default([]) | selectattr('stdout', 'defined') | list -%}
+      {%- set out = [] -%}
+      {%- for t in _k8s_tenants -%}
+      {%-   for p in t.pools -%}
+      {%-     set found = pools | selectattr('pool_name', 'equalto', p.name) | list -%}
+      {%-     set current = (found[0].quota_max_bytes | int) if found else 0 -%}
+      {%-     set _ = out.append({
+                'tenant': t.name,
+                'what': 'pool ' ~ p.name,
+                'exists': found | length > 0,
+                'current': current if current > 0 else none,
+                'new': p.quota_bytes | int,
+                'used': stats | selectattr('name', 'equalto', p.name) | map(attribute='stats.stored')
+                        | map('int') | first | default(0),
+                'size': (found[0].size | int) if found else default_size}) -%}
+      {%-   endfor -%}
+      {%-   if t.cephfs -%}
+      {%-     set info = group_info | selectattr('item.cephfs_group', 'equalto', t.cephfs_group)
+                         | map(attribute='stdout') | map('from_json') | list -%}
+      {%-     set _ = out.append({
+                'tenant': t.name,
+                'what': 'subvolume group ' ~ t.cephfs_group,
+                'exists': info | length > 0,
+                'current': info[0].bytes_quota if info and info[0].bytes_quota is number else none,
+                'new': t.cephfs_quota_bytes | int,
+                'used': (info[0].bytes_used | int) if info else 0,
+                'size': 0}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Find quotas that would shrink below the data stored under them
+  ansible.builtin.set_fact:
+    _k8s_quota_shrinks: >-
+      {%- set out = [] -%}
+      {%- for q in _k8s_quota_plan
+            if q.exists and (q.current is none or q.new < q.current)
+               and q.new < q.used * (1 + ceph_k8s_quota_headroom | float) -%}
+      {%-   set _ = out.append(q.tenant ~ ': ' ~ q.what ~ ' from '
+                               ~ ('%.2f GiB' | format(q.current / 1073741824) if q.current is not none else 'no quota')
+                               ~ ' to ' ~ '%.2f GiB' | format(q.new / 1073741824)
+                               ~ ' with ' ~ '%.2f GiB' | format(q.used / 1073741824) ~ ' stored, which needs at least '
+                               ~ '%.2f GiB' | format(q.used * (1 + ceph_k8s_quota_headroom | float) / 1073741824)) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Refuse to shrink a quota below the data stored under it
+  ansible.builtin.fail:
+    msg: >-
+      These quotas in ceph_k8s_clusters would drop below the data stored under them:
+      {{ _k8s_quota_shrinks | join('; ') }} (ceph_k8s_quota_headroom {{ ceph_k8s_quota_headroom }}).
+      Ceph would block every write of the tenant. Free space in the tenant first: delete
+      volumes or snapshots, and run fstrim in the pods or ceph-csi's ReclaimSpace for
+      RBD volumes, whose deleted files keep their space until then. Or choose a larger
+      quota. Nothing was changed.
+  when: _k8s_quota_shrinks | length > 0
+
+# Capacity from the CRUSH weights (TiB): they include OSDs that are down, so
+# converging while a node is down isn't refused for the capacity it lacks.
+- name: Sum up the quotas and the capacity
+  ansible.builtin.set_fact:
+    _k8s_quota_capacity:
+      committed: "{{ _k8s_quota_plan | selectattr('size') | map(attribute='new') | sum }}"
+      committed_raw: >-
+        {%- set ns = namespace(raw=0) -%}
+        {%- for q in _k8s_quota_plan -%}{%- set ns.raw = ns.raw + q.new * q.size -%}{%- endfor -%}
+        {{ ns.raw }}
+      raw: >-
+        {{ ((_k8s_capacity.stdout_lines[0] | from_json).nodes | selectattr('type', 'equalto', 'osd')
+            | map(attribute='crush_weight') | map('float') | sum * 1099511627776) | int }}
+      nearfull_ratio: "{{ (_k8s_capacity.stdout_lines[1] | from_json).nearfull_ratio | float }}"
+      default_size: "{{ _k8s_capacity.stdout_lines[2] | int }}"
+
+- name: Refuse quotas that add up to more than the cluster holds
+  ansible.builtin.fail:
+    msg: >-
+      The quotas in ceph_k8s_clusters add up to {{ '%.2f GiB' | format(c.committed | int / 1073741824) }},
+      {{ '%.2f GiB' | format(c.committed_raw | int / 1073741824) }} raw with their replicas. The OSDs
+      hold {{ '%.2f GiB' | format(c.raw | int / 1073741824) }} raw, of which
+      {{ '%.2f GiB' | format(_limit | int / 1073741824) }} may be claimed (nearfull ratio {{ c.nearfull_ratio }},
+      ceph_k8s_quota_overcommit {{ ceph_k8s_quota_overcommit }}): about
+      {{ '%.2f GiB' | format(_limit | int / (c.default_size | int) / 1073741824) }} of quotas at
+      {{ c.default_size }} replicas. Lower the quotas or add OSDs. Nothing was changed.
+  when: c.raw | int > 0 and c.committed_raw | int > _limit | int
+  vars:
+    c: "{{ _k8s_quota_capacity }}"
+    _limit: "{{ (c.raw | int * c.nearfull_ratio | float * ceph_k8s_quota_overcommit | float) | int }}"
+
+- name: Record the quotas that change
+  ansible.builtin.set_fact:
+    _k8s_quota_changes: >-
+      {%- set out = [] -%}
+      {%- for q in _k8s_quota_plan if q.exists and q.current != q.new -%}
+      {%-   set _ = out.append(q.tenant ~ ': ' ~ q.what ~ ' '
+                               ~ ('%.2f GiB' | format(q.current / 1073741824) if q.current is not none else 'no quota')
+                               ~ ' -> ' ~ '%.2f GiB' | format(q.new / 1073741824)) -%}
+      {%- endfor -%}
+      {{ out }}

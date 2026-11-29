@@ -321,7 +321,9 @@ an EEPROM update or on a replacement Pi.
 
 Once the cluster exists, `make firmware` and `make network` gate their disruptive step
 (the reboot, `netplan apply`) on cluster health: no health checks and all placement
-groups `active+clean`, before and after each node. Nodes without a pending change are
+groups `active+clean`, before and after each node. PGs that are being scrubbed or
+snapshot-trimmed count as clean, and `PG_NOT_SCRUBBED` / `PG_NOT_DEEP_SCRUBBED` never
+block (`ceph_maintenance_ignored_checks`): scrubs run all the time and may lag on these nodes. Nodes without a pending change are
 not gated. If the cluster has a known, harmless warning, add its check name to
 `ceph_health_allowed_checks` in `inventory/group_vars/ceph/main.yml`, or a run with
 pending changes stops after about 30 minutes of waiting. A change that couldn't be
@@ -389,7 +391,7 @@ the RBD resources, and the CephFS resources only if it has a `cephfs_quota_gib`:
 | Ceph resource | Name | Purpose |
 |---|---|---|
 | RBD pool | `k8s-<name>-rbd` | Block volumes (RWO), pool quota `rbd_quota_gib` |
-| CephFS data pool | `k8s-<name>-cephfs-data` | File data of the cluster's CephFS volumes |
+| CephFS data pool | `k8s-<name>-cephfs-data` | File data of the cluster's CephFS volumes, pool quota 1.1 × `cephfs_quota_gib` (`ceph_k8s_cephfs_pool_quota_ratio`) |
 | CephFS subvolume group | `k8s-<name>` | Parent of all CephFS volumes (RWX), quota `cephfs_quota_gib`, data in the pool above |
 | RADOS namespace | `k8s-<name>` in the metadata pool | ceph-csi's CephFS volume journal |
 | Ceph users | `client.k8s-<name>-rbd-{provisioner,node}`, `client.k8s-<name>-cephfs-{provisioner,node}` | Caps limited to the pools, namespace and path above |
@@ -403,7 +405,36 @@ any drift. A key of one cluster can't read or change the volumes of another. Exc
 the CephFS users need `mgr "allow rw"` for ceph-csi, which can't be narrowed to a tenant,
 so treat the CephFS keys like admin credentials. The sum of all quotas must stay below
 the usable capacity (about 780 GiB): a full pool stops only its own tenant, but a full
-cluster stops all of them.
+cluster stops all of them. `make ceph` refuses quotas that don't fit (see below).
+
+### Resizing a Kubernetes cluster's storage
+
+Quotas reserve nothing: all pools share the cluster's capacity, and no data moves when a
+quota changes. Change `rbd_quota_gib` or `cephfs_quota_gib` and run `make ceph`; it sets
+the pool quotas, the subvolume group's quota and the pools' `target_size_bytes` (the
+quota, so the autoscaler sizes the PGs for the data to come instead of splitting them
+under load). `make ceph ANSIBLE_ARGS="--check"` lists the changes under `change_quotas`.
+
+Before changing anything, the run refuses:
+
+* **A quota that shrinks below the data stored under it** plus 10 %
+  (`ceph_k8s_quota_headroom`). Ceph would accept it and then block every write of that
+  tenant. RBD volumes keep the space of deleted files until it's discarded, so run
+  `fstrim` in the pods or ceph-csi's ReclaimSpace first; snapshots and the RBD trash
+  count too. `ceph df detail` (column STORED) and `ceph fs subvolumegroup info cephfs
+  k8s-<name>` (`bytes_used`) show the usage. The subvolume group is also resized with
+  `--no_shrink`, so Ceph refuses on its own should the data grow in the meantime.
+* **Quotas that add up to more than the cluster holds**: all quotas with their replicas
+  must fit into the raw capacity of all OSDs (down ones included) up to the nearfull
+  ratio. To overcommit knowingly, raise `ceph_k8s_quota_overcommit` above 1. The `rbd`
+  pool and the `cephfs` file system's own pools have no quota and aren't counted.
+
+The CephFS data pool's quota sits 10 % above the subvolume group's: clients hit the
+group's quota first, and the pool's stops a client that writes into the pool directly,
+past CephFS. Ceph doesn't tell Kubernetes about either: ceph-csi provisions volumes
+beyond a quota (they're thin), which only fail once the data really fills it. A
+`ResourceQuota` on `<storageclass>.storageclass.storage.k8s.io/requests.storage` keeps
+Kubernetes within the same limits.
 
 ### Handing the keys to a Kubernetes cluster
 
@@ -612,7 +643,7 @@ To run the stack on the Pis again, set `ceph_monitoring_enabled: true`; it then 
 |-----------------------------|------------------------------------------------------------------------------------------------------|
 | Change configuration        | Edit the inventory / role defaults, run `make site`                                                  |
 | Add a Kubernetes cluster    | Add it to `ceph_k8s_clusters`, `make ceph`, then copy its keys into your secret store (see "Kubernetes clusters") |
-| Change a Kubernetes quota   | Change `rbd_quota_gib` / `cephfs_quota_gib`, `make ceph`                                              |
+| Change a Kubernetes quota   | Change `rbd_quota_gib` / `cephfs_quota_gib`, `make ceph`. Refused when it shrinks below the stored data or the quotas exceed the capacity (see "Resizing a Kubernetes cluster's storage") |
 | Rotate a Kubernetes key     | `ceph auth rm client.k8s-<name>-<role>`, `make ceph` (creates it with a new key), copy the new key into your secret store, update the Kubernetes Secret, restart the ceph-csi pods. Mounts using the old key stop working once it's removed, so do this in a maintenance window |
 | Remove a Kubernetes cluster | Delete it from `ceph_k8s_clusters`, `make delete-k8s-cluster NAME=<name>`. Deletes its users and all its data (see "Removing a Kubernetes cluster"). No other cluster is affected |
 | Lock a Kubernetes cluster out, keep its data | `ceph auth rm` its four `client.k8s-<name>-*` users. The next `make ceph` creates them again with new keys, unless you remove the cluster |
@@ -627,7 +658,7 @@ To run the stack on the Pis again, set `ceph_monitoring_enabled: true`; it then 
 | Replace a node (new OS disk) | Flash it as in steps 6 to 8, run `make site` **without** `wipe_osd_disks`. The node rejoins the existing cluster. If its OSD disk still holds the OSD, bring it back with `ceph cephadm osd activate <host>` |
 | Check memory headroom       | `ceph orch ps` (column `MEM USE`) and `free -h` on each node, after a few days of real load           |
 | Dry run of all changes      | `make check` (`--check --diff`, changes nothing; reads the live cluster state, so it needs an installed cluster) |
-| Lint and test               | `make lint` (yamllint, ansible-lint, shellcheck, actionlint, vault check) and `make test` (syntax check; renders cloud-init files, netplan and specs with dummy secrets and validates them; needs no vault password); CI runs both |
+| Lint and test               | `make lint` (yamllint, ansible-lint, shellcheck, actionlint, vault check) and `make test` (syntax check; renders cloud-init files, netplan and specs with dummy secrets and validates them, runs the quota guards on sample cluster states and checks the health gate's PG states; needs no vault password); CI runs both |
 | Check the release pins      | `make check-pins`: the cephadm checksum and image digest in the inventory must belong to `ceph_version` |
 
 Unattended-upgrades installs security updates but never reboots a node on its own.
@@ -647,8 +678,10 @@ the upgrade could be affected:
   on it, with the OSD on a logical volume. It then waits for a healthy cluster, runs
   everything a second time (which must change nothing, and must not print a key) and
   once more in check mode, and verifies the OSD, the `rbd` pool, the `cephfs` file
-  system and the Kubernetes tenants. The test's overrides are in
-  `tests/integration/vars.yml`.
+  system and the Kubernetes tenants, then resizes a tenant's quotas: growing, shrinking,
+  and refusing to shrink below the stored data or beyond the capacity. The test's
+  overrides are in `tests/integration/vars.yml`, with 1 GiB quotas that fit the
+  runner's 12 GiB OSD.
 
 * **upgrade:** `tests/integration/upgrade.sh` rehearses `make upgrade` on a single-node
   cluster with three OSDs and a standby MGR (`tests/integration/upgrade-vars.yml`). It

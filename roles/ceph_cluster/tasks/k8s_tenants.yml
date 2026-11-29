@@ -1,7 +1,7 @@
 ---
 # Kubernetes clusters as tenants (ceph_k8s_clusters): per cluster an RBD pool with
-# a quota, a CephFS data pool with a subvolume group and its quota (unless the
-# cluster has no cephfs_quota_gib), and Ceph users restricted to them. A cluster removed from the list is deleted, with its users and
+# a quota, a CephFS data pool with a quota and a subvolume group with its quota
+# (unless the cluster has no cephfs_quota_gib), and Ceph users restricted to them. A cluster removed from the list is deleted, with its users and
 # all its data, volumes included, once confirmed with `make delete-k8s-cluster
 # NAME=<name>`. The keys stay in Ceph; see the README for handing them to the
 # Kubernetes clusters.
@@ -16,7 +16,7 @@
 
 - name: Create pools for Kubernetes tenants
   ansible.builtin.command: "{{ ceph_shell }} ceph osd pool create {{ item }} {{ ceph_k8s_pool_pg_num }}"
-  loop: "{{ _k8s_tenants | map(attribute='rbd_pool') + _k8s_tenants | selectattr('cephfs') | map(attribute='cephfs_data_pool') }}"
+  loop: "{{ _k8s_tenants | map(attribute='pools') | flatten | map(attribute='name') }}"
   when: item not in _k8s_pool_names
   changed_when: true
 
@@ -38,16 +38,33 @@
                   | map(attribute='application_metadata') | first | default({}))
   changed_when: true
 
-# A full pool blocks only its own tenant; a full cluster blocks all of them.
-- name: Set quotas of the RBD pools
-  ansible.builtin.command: "{{ ceph_shell }} ceph osd pool set-quota {{ item.rbd_pool }} max_bytes {{ item.rbd_quota_bytes }}"
-  loop: "{{ _k8s_tenants }}"
+# A full pool blocks only its own tenant; a full cluster blocks all of them. Both
+# pools have a quota: the CephFS data pool's stops clients that write into the
+# pool past CephFS and the subvolume group's quota. A quota that shrinks below the
+# stored data was refused by the plan (k8s_tenants_quotas.yml).
+- name: Set quotas of the pools of Kubernetes tenants
+  ansible.builtin.command: "{{ ceph_shell }} ceph osd pool set-quota {{ item.name }} max_bytes {{ item.quota_bytes }}"
+  loop: "{{ _k8s_tenants | map(attribute='pools') | flatten }}"
   loop_control:
-    label: "{{ item.rbd_pool }}={{ item.rbd_quota_bytes }}"
+    label: "{{ item.name }}={{ item.quota_bytes }}"
   when: >-
     (_k8s_pools.stdout | from_json
-     | selectattr('pool_name', 'equalto', item.rbd_pool)
-     | map(attribute='quota_max_bytes') | first | default(0)) | int != item.rbd_quota_bytes | int
+     | selectattr('pool_name', 'equalto', item.name)
+     | map(attribute='quota_max_bytes') | first | default(0)) | int != item.quota_bytes | int
+  changed_when: true
+
+# The autoscaler sizes a pool's PGs for its target size while the pool is still
+# empty, instead of splitting PGs under load once the data is there.
+- name: Set the target sizes of the pools of Kubernetes tenants
+  ansible.builtin.command: "{{ ceph_shell }} ceph osd pool set {{ item.name }} target_size_bytes {{ item.target_size_bytes }}"
+  loop: "{{ _k8s_tenants | map(attribute='pools') | flatten }}"
+  loop_control:
+    label: "{{ item.name }}={{ item.target_size_bytes }}"
+  when: >-
+    (_k8s_pools.stdout | from_json
+     | selectattr('pool_name', 'equalto', item.name)
+     | map(attribute='options') | first | default({})).target_size_bytes | default(0) | int
+    != item.target_size_bytes | int
   changed_when: true
 
 # Also tags the pool with the cephfs application.
@@ -82,10 +99,12 @@
   # In check mode, a new group was not created.
   when: not ansible_check_mode or item.cephfs_group in _k8s_group_names
 
+# --no_shrink: also Ceph refuses to shrink below the data in the group, should it
+# have grown since the plan checked it.
 - name: Set quotas of the CephFS subvolume groups
   ansible.builtin.command: >-
     {{ ceph_shell }} ceph fs subvolumegroup resize {{ ceph_k8s_filesystem }} {{ item.item.cephfs_group }}
-    {{ item.item.cephfs_quota_bytes }}
+    {{ item.item.cephfs_quota_bytes }} --no_shrink
   loop: "{{ _k8s_group_info.results | selectattr('stdout', 'defined') }}"
   loop_control:
     label: "{{ item.item.cephfs_group }}={{ item.item.cephfs_quota_bytes }}"

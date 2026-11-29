@@ -1,0 +1,129 @@
+---
+# Runs the quota checks of the Kubernetes tenants
+# (roles/ceph_cluster/tasks/k8s_tenants_quotas.yml) on sample cluster states, without
+# a cluster: which quota changes pass and which are refused. Run by `make test`; the
+# integration test covers the same on a real cluster.
+- name: Check the quota guards of the Kubernetes tenants
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../roles/ceph_cluster/defaults/main.yml
+  vars:
+    # Three Kingston NV3 1 TB, as on the Pis: 2794 GiB raw, 2375 GiB up to the
+    # nearfull ratio, 791 GiB of quotas at 3 replicas.
+    pi_osds: [0.9096, 0.9096, 0.9096]
+    inventory_tenants:
+      - { name: production, rbd_quota_gib: 200, cephfs_quota_gib: 50 }
+      - { name: test, rbd_quota_gib: 50, cephfs_quota_gib: 10 }
+      - { name: core-services, rbd_quota_gib: 100 }
+    cases:
+      - name: the inventory's quotas fit a new cluster
+        clusters: "{{ inventory_tenants }}"
+        osds: "{{ pi_osds }}"
+        expect: ok
+        changes: []
+      - name: growing a quota
+        clusters: [{ name: production, rbd_quota_gib: 200 }]
+        pools: [{ name: k8s-production-rbd, quota_gib: 100, stored_gib: 90 }]
+        osds: "{{ pi_osds }}"
+        expect: ok
+        changes: ["production: pool k8s-production-rbd 100.00 GiB -> 200.00 GiB"]
+      - name: growing a quota that is already exceeded
+        clusters: [{ name: production, rbd_quota_gib: 200 }]
+        pools: [{ name: k8s-production-rbd, quota_gib: 100, stored_gib: 195 }]
+        osds: "{{ pi_osds }}"
+        expect: ok
+      - name: shrinking a quota that stays above the stored data
+        clusters: [{ name: production, rbd_quota_gib: 200 }]
+        pools: [{ name: k8s-production-rbd, quota_gib: 300, stored_gib: 150 }]
+        osds: "{{ pi_osds }}"
+        expect: ok
+        changes: ["production: pool k8s-production-rbd 300.00 GiB -> 200.00 GiB"]
+      - name: shrinking a quota into the headroom above the stored data
+        clusters: [{ name: production, rbd_quota_gib: 200 }]
+        pools: [{ name: k8s-production-rbd, quota_gib: 300, stored_gib: 190 }]
+        osds: "{{ pi_osds }}"
+        expect: >-
+          production: pool k8s-production-rbd from 300.00 GiB to 200.00 GiB with 190.00 GiB stored,
+          which needs at least 209.00 GiB
+      - name: shrinking a quota to the stored data without headroom
+        clusters: [{ name: production, rbd_quota_gib: 200 }]
+        pools: [{ name: k8s-production-rbd, quota_gib: 300, stored_gib: 200 }]
+        osds: "{{ pi_osds }}"
+        headroom: 0
+        expect: ok
+      - name: a first quota on a CephFS data pool that holds more
+        clusters: [{ name: production, rbd_quota_gib: 200, cephfs_quota_gib: 50 }]
+        pools:
+          - { name: k8s-production-rbd, quota_gib: 200 }
+          - { name: k8s-production-cephfs-data, stored_gib: 60 }
+        groups: [{ name: k8s-production, quota_gib: 50, used_gib: 45 }]
+        osds: "{{ pi_osds }}"
+        expect: "production: pool k8s-production-cephfs-data from no quota to 55.00 GiB with 60.00 GiB stored"
+      - name: a first quota on a CephFS data pool that holds less
+        clusters: [{ name: production, rbd_quota_gib: 200, cephfs_quota_gib: 50 }]
+        pools:
+          - { name: k8s-production-rbd, quota_gib: 200 }
+          - { name: k8s-production-cephfs-data, stored_gib: 30 }
+        groups: [{ name: k8s-production, quota_gib: 50, used_gib: 30 }]
+        osds: "{{ pi_osds }}"
+        expect: ok
+        changes: ["production: pool k8s-production-cephfs-data no quota -> 55.00 GiB"]
+      - name: shrinking a subvolume group below its data
+        clusters: [{ name: production, rbd_quota_gib: 200, cephfs_quota_gib: 50 }]
+        pools:
+          - { name: k8s-production-rbd, quota_gib: 200 }
+          - { name: k8s-production-cephfs-data, quota_gib: 88, stored_gib: 40 }
+        groups: [{ name: k8s-production, quota_gib: 80, used_gib: 48 }]
+        osds: "{{ pi_osds }}"
+        expect: "production: subvolume group k8s-production from 80.00 GiB to 50.00 GiB with 48.00 GiB stored"
+      - name: a quota for a subvolume group that has none
+        clusters: [{ name: production, rbd_quota_gib: 200, cephfs_quota_gib: 50 }]
+        pools:
+          - { name: k8s-production-rbd, quota_gib: 200 }
+          - { name: k8s-production-cephfs-data, quota_gib: 55, stored_gib: 5 }
+        groups: [{ name: k8s-production, used_gib: 5 }]
+        osds: "{{ pi_osds }}"
+        expect: ok
+        changes: ["production: subvolume group k8s-production no quota -> 50.00 GiB"]
+      - name: quotas just within the capacity
+        clusters: [{ name: big, rbd_quota_gib: 790 }]
+        osds: "{{ pi_osds }}"
+        expect: ok
+      - name: quotas beyond the capacity
+        clusters: [{ name: big, rbd_quota_gib: 800 }]
+        osds: "{{ pi_osds }}"
+        expect: "add up to 800.00 GiB, 2400.00 GiB raw with their replicas"
+      - name: the CephFS data pool's quota counts towards the capacity
+        clusters: [{ name: big, rbd_quota_gib: 700, cephfs_quota_gib: 90 }]
+        osds: "{{ pi_osds }}"
+        expect: "add up to 799.00 GiB"
+      - name: quotas beyond the capacity, knowingly overcommitted
+        clusters: [{ name: big, rbd_quota_gib: 800 }]
+        osds: "{{ pi_osds }}"
+        overcommit: 1.5
+        expect: ok
+      - name: the replicas of an existing pool count, not the default
+        clusters: [{ name: big, rbd_quota_gib: 1000 }]
+        pools: [{ name: k8s-big-rbd, quota_gib: 1000, size: 2 }]
+        osds: "{{ pi_osds }}"
+        expect: ok
+      - name: a cluster without OSDs isn't checked for capacity
+        clusters: [{ name: big, rbd_quota_gib: 800 }]
+        osds: []
+        expect: ok
+  tasks:
+    # Before the cases override them: a variable can't default to itself.
+    - name: Record the defaults of the quota settings
+      ansible.builtin.set_fact:
+        _defaults:
+          headroom: "{{ ceph_k8s_quota_headroom }}"
+          overcommit: "{{ ceph_k8s_quota_overcommit }}"
+
+    - name: Run the cases
+      ansible.builtin.include_tasks: tasks/k8s-quotas-case.yml
+      loop: "{{ cases }}"
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"

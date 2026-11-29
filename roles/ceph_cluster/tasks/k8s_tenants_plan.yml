@@ -107,6 +107,38 @@
       {%- endfor -%}
       {{ out }}
 
+# --- Quotas ---------------------------------------------------------------------
+
+- name: Read pool usage
+  ansible.builtin.command: "{{ ceph_shell }} ceph df detail --format json"
+  register: _k8s_df
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+- name: Read the subvolume groups of the Kubernetes tenants
+  ansible.builtin.command: "{{ ceph_shell }} ceph fs subvolumegroup info {{ ceph_k8s_filesystem }} {{ item.cephfs_group }}"
+  loop: "{{ _k8s_tenants | selectattr('cephfs') | selectattr('cephfs_group', 'in', _k8s_group_names) }}"
+  loop_control:
+    label: "{{ item.cephfs_group }}"
+  register: _k8s_group_info_before
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+# One container for three reads: each `cephadm shell` takes seconds on a Pi.
+- name: Read the capacity of the OSDs
+  ansible.builtin.command: >-
+    {{ ceph_shell }} sh -c 'ceph osd tree --format json && ceph osd dump --format json
+    && ceph config get mon osd_pool_default_size'
+  register: _k8s_capacity
+  changed_when: false
+  check_mode: false
+  timeout: "{{ ceph_k8s_read_timeout }}"
+
+- name: Check the quotas of the Kubernetes tenants
+  ansible.builtin.include_tasks: k8s_tenants_quotas.yml
+
 # --- Tenants on the cluster that are no longer in the inventory -----------------
 
 # Found by the names this role gives their users, pools and subvolume group. Other
@@ -177,14 +209,6 @@
   check_mode: false
   timeout: "{{ ceph_k8s_read_timeout }}"
 
-- name: Read pool usage of tenants to delete
-  ansible.builtin.command: "{{ ceph_shell }} ceph df detail --format json"
-  register: _k8s_del_df
-  changed_when: false
-  check_mode: false
-  timeout: "{{ ceph_k8s_read_timeout }}"
-  when: _k8s_delete | length > 0
-
 # What each deletion destroys, for the plan and the confirmation.
 - name: Summarize the tenants to delete
   ansible.builtin.set_fact:
@@ -203,7 +227,7 @@
       {%- endfor -%}
       {{ out }}
   vars:
-    _stats: "{{ (_k8s_del_df.stdout | from_json).pools if _k8s_delete | length > 0 else [] }}"
+    _stats: "{{ (_k8s_df.stdout | from_json).pools }}"
 
 - name: Plan the changes of Ceph users
   ansible.builtin.set_fact:
@@ -222,6 +246,7 @@
     msg:
       create_users: "{{ _k8s_users_create | map(attribute='entity') | list }}"
       update_caps: "{{ _k8s_users_update | map(attribute='entity') | list }}"
+      change_quotas: "{{ _k8s_quota_changes }}"
       delete_tenants: "{{ _k8s_delete_summary }}"
 
 # --- Confirmation ---------------------------------------------------------------
