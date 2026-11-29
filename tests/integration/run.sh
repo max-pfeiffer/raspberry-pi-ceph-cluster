@@ -161,6 +161,18 @@ done
 pool_exists k8s-test-rbd || { echo "::error::A refused run deleted k8s-test-rbd."; exit 1; }
 endgroup
 
+group "Tearing down a tenant: the skip switch lets a repair run past the pending deletion"
+plain_playbook -e "$(tenants production)" -e ceph_k8s_skip_tenants=true | tee "$work/skipped.log"
+grep -qF "ceph_k8s_skip_tenants is set" "$work/skipped.log" \
+  || { echo "::error::The skip switch was not reported."; exit 1; }
+for user in $(test_users); do
+  user_exists "$user" || { echo "::error::The skipped run removed $user."; exit 1; }
+done
+for pool in k8s-test-rbd k8s-test-cephfs-data; do
+  pool_exists "$pool" || { echo "::error::The skipped run deleted $pool."; exit 1; }
+done
+endgroup
+
 group "Tearing down a tenant: deleted with its volumes once confirmed"
 plain_playbook -e "$(tenants production)" -e ceph_k8s_confirm_delete=test
 for user in $(test_users); do

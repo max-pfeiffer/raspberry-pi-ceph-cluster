@@ -47,9 +47,10 @@ lint: $(DEPS) ## Run yamllint, ansible-lint, shellcheck, actionlint and the vaul
 	$(RUN) shellcheck scripts/*.sh tests/integration/*.sh
 	$(RUN) actionlint
 	scripts/check-vault-encrypted.sh $$(git ls-files '*vault.yml')
-	@# Set in a file, it would confirm every future deletion of a Kubernetes cluster.
-	@if git grep -nE '^[[:space:]]*ceph_k8s_confirm_delete[[:space:]]*:' -- '*.yml' '*.yaml'; then \
-	  echo "ceph_k8s_confirm_delete must not be set in a file, see make delete-k8s-cluster" >&2; exit 1; \
+	@# Only for one run: set in a file, ceph_k8s_confirm_delete would confirm every future
+	@# deletion of a Kubernetes cluster, ceph_k8s_skip_tenants would stop managing them.
+	@if git grep -nE '^[[:space:]]*(ceph_k8s_confirm_delete|ceph_k8s_skip_tenants)[[:space:]]*:' -- '*.yml' '*.yaml'; then \
+	  echo "ceph_k8s_confirm_delete and ceph_k8s_skip_tenants must not be set in a file, only with -e for one run" >&2; exit 1; \
 	fi
 
 # Runs against a copy of the inventory without vault.yml, with dummy secrets and

@@ -10,7 +10,7 @@
     msg: >-
       ceph_k8s_skip_tenants is set: the Kubernetes tenants are neither checked, nor
       created, updated or deleted in this run.
-  when: ceph_k8s_skip_tenants | bool
+  when: ceph_k8s_skip_tenants | default(false) | bool
 
 - name: List file systems before changing anything
   ansible.builtin.command: "{{ ceph_shell }} ceph fs ls --format json"
@@ -19,7 +19,7 @@
   check_mode: false
   timeout: "{{ ceph_k8s_read_timeout }}"
   when:
-    - not ceph_k8s_skip_tenants | bool
+    - not ceph_k8s_skip_tenants | default(false) | bool
     - ceph_k8s_clusters | length > 0 or ceph_filesystems | length > 0
 
 - name: Plan Kubernetes tenants before changing anything

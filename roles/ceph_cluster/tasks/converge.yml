@@ -106,7 +106,7 @@
 - name: Converge Kubernetes tenants
   ansible.builtin.include_tasks: k8s_tenants.yml
   when: >-
-    not ceph_k8s_skip_tenants | bool
+    not ceph_k8s_skip_tenants | default(false) | bool
     and (ceph_k8s_clusters | length > 0 or ceph_filesystems | length > 0)
     and (not ansible_check_mode
          or ceph_k8s_filesystem in (_filesystems.stdout | from_json | map(attribute='name') | list))

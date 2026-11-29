@@ -52,10 +52,10 @@ ceph_k8s_purge_timeout: 1800
 # Seconds each read of the tenant plan may take. The plan runs before any change,
 # so a hanging MDS or mgr would otherwise block every run, repairs included.
 ceph_k8s_read_timeout: 120
-# Skips the Kubernetes tenants altogether (no plan, no create, update or delete),
-# to converge a cluster whose MDS or mgr doesn't answer:
-# `make ceph ANSIBLE_ARGS="-e ceph_k8s_skip_tenants=true"`.
-ceph_k8s_skip_tenants: false
+# ceph_k8s_skip_tenants skips the Kubernetes tenants altogether (no plan, no
+# create, update or delete), to converge a cluster whose MDS or mgr doesn't
+# answer: `make ceph ANSIBLE_ARGS="-e ceph_k8s_skip_tenants=true"`. Only for one
+# run: deliberately not defined here, and no file may set it (`make lint`).
 ceph_k8s_filesystem: "{{ ceph_filesystems[0].name }}"
 # Initial PGs of each tenant pool. With 3 OSDs, every OSD holds a copy of every
 # PG and refuses new pools above mon_max_pg_per_osd (250), so the pools start
