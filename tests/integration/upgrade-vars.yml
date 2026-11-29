@@ -8,8 +8,10 @@
 # the first pool exists.
 ceph_bootstrap_extra_args: [--single-host-defaults]
 # Not vars.yml's pool size 1: an OSD of a pool without a second copy is never safe
-# to stop, and the upgrade would wait for it forever.
-ceph_config_extra: []
+# to stop, and the upgrade would wait for it forever. --single-host-defaults sets
+# mgr_standby_modules too; set here as well, as vars.yml does.
+ceph_config_extra:
+  - { who: mgr, option: mgr_standby_modules, value: "false" }
 
 ceph_osd_services:
   - service_id: nvme

@@ -180,6 +180,7 @@ canary='{"ceph_config_extra": [
   {"who": "global", "option": "osd_pool_default_size", "value": "1"},
   {"who": "global", "option": "mon_allow_pool_size_one", "value": "true"},
   {"who": "global", "option": "mon_warn_on_pool_no_redundancy", "value": "false"},
+  {"who": "mgr", "option": "mgr_standby_modules", "value": "false"},
   {"who": "mgr", "option": "mgr_stats_period", "value": "7"}]}'
 expect_refusal "make delete-k8s-cluster NAME=test" -e "$(tenants production)" -e "$canary"
 [[ $(ceph config get mgr mgr_stats_period) != 7 ]] \

@@ -8,7 +8,8 @@ vault_ceph_dashboard_password: integration-test-only
 ceph_host_extra_labels: [monitoring, mds]
 # Active and standby MGR on the one host, as on three nodes: cephadm redeploys the
 # bootstrap MGR with the spec's container arguments (OOM score, memory limit) only
-# after failing over to a standby.
+# after failing over to a standby. Two MGRs share a host only without standby
+# modules (mgr_standby_modules below), whose ports would conflict.
 ceph_mgr_count_per_host: 2
 ceph_mds_count: 1
 
@@ -20,11 +21,13 @@ ceph_osd_services:
     data_devices:
       paths: [/dev/ci-osd/data0]
 
-# One OSD can't hold three replicas.
+# One OSD can't hold three replicas. Standby MGRs without modules, so two can
+# run on the one host (set before the cluster spec is applied).
 ceph_config_extra:
   - { who: global, option: osd_pool_default_size, value: "1" }
   - { who: global, option: mon_allow_pool_size_one, value: "true" }
   - { who: global, option: mon_warn_on_pool_no_redundancy, value: "false" }
+  - { who: mgr, option: mgr_standby_modules, value: "false" }
 
 # A single MDS has no standby, and runners have little free disk space.
 ceph_health_allowed_checks: [MDS_INSUFFICIENT_STANDBY, MON_DISK_LOW]
