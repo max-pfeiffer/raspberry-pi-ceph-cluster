@@ -21,6 +21,12 @@
       ceph_k8s_quota_overcommit above 0 (now {{ ceph_k8s_quota_overcommit }}).
     quiet: true
 
+# The three outputs of _k8s_capacity, one per line: osd tree, osd dump and the
+# default pool size. The ceph CLI follows JSON with blank lines, so drop those.
+- name: Split the capacity reads
+  ansible.builtin.set_fact:
+    _k8s_capacity_lines: "{{ _k8s_capacity.stdout_lines | map('trim') | select | list }}"
+
 # Every quota of every tenant: what it limits, its quota on the cluster now (none
 # for no quota, or one not created yet), the new one, the data stored under it,
 # and the replicas the quota costs in raw capacity (0 for the subvolume group,
@@ -30,7 +36,7 @@
     _k8s_quota_plan: >-
       {%- set pools = _k8s_pools_before.stdout | from_json -%}
       {%- set stats = (_k8s_df.stdout | from_json).pools -%}
-      {%- set default_size = _k8s_capacity.stdout_lines[2] | int -%}
+      {%- set default_size = _k8s_capacity_lines[2] | int -%}
       {%- set group_info = _k8s_group_info_before.results | default([]) | selectattr('stdout', 'defined') | list -%}
       {%- set out = [] -%}
       {%- for t in _k8s_tenants -%}
@@ -99,10 +105,10 @@
         {%- for q in _k8s_quota_plan -%}{%- set ns.raw = ns.raw + q.new * q.size -%}{%- endfor -%}
         {{ ns.raw }}
       raw: >-
-        {{ ((_k8s_capacity.stdout_lines[0] | from_json).nodes | selectattr('type', 'equalto', 'osd')
+        {{ ((_k8s_capacity_lines[0] | from_json).nodes | selectattr('type', 'equalto', 'osd')
             | map(attribute='crush_weight') | map('float') | sum * 1099511627776) | int }}
-      nearfull_ratio: "{{ (_k8s_capacity.stdout_lines[1] | from_json).nearfull_ratio | float }}"
-      default_size: "{{ _k8s_capacity.stdout_lines[2] | int }}"
+      nearfull_ratio: "{{ (_k8s_capacity_lines[1] | from_json).nearfull_ratio | float }}"
+      default_size: "{{ _k8s_capacity_lines[2] | int }}"
 
 - name: Refuse quotas that add up to more than the cluster holds
   ansible.builtin.fail:

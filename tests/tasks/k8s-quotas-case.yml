@@ -36,9 +36,12 @@
             {%- endfor -%}
             {{ out }}
         _k8s_capacity:
+          # Laid out like the ceph CLI prints it: blank lines after JSON.
           stdout_lines:
             - "{{ {'nodes': case.osds | map('community.general.dict_kv', 'crush_weight') | map('combine', {'type': 'osd'}) | list} | to_json }}"
+            - ""
             - "{{ {'nearfull_ratio': 0.85} | to_json }}"
+            - ""
             - "{{ case.default_size | default(3) | string }}"
 
     - name: "Check the quotas: {{ case.name }}"
