@@ -249,9 +249,10 @@ Download the **Ubuntu Server 24.04 LTS** *preinstalled server image for Raspberr
 <https://ubuntu.com/download/raspberry-pi>, and verify its checksum.
 
 Use a release that Ceph tests as a container host for the pinned `ceph_version` (see the
-[OS recommendations](https://docs.ceph.com/en/latest/start/os-recommendations/)): for
-Ceph 21 that's 24.04 or 22.04, not 26.04. `make ceph-prereqs` refuses any other release;
-the list is `ceph_prereqs_supported_ubuntu` in `roles/ceph_prereqs/defaults/main.yml`.
+[OS recommendations](https://docs.ceph.com/en/latest/start/os-recommendations/)).
+`make ceph-prereqs` refuses any other release; the list is `ceph_prereqs_supported_ubuntu`
+in `roles/ceph_prereqs/defaults/main.yml` (currently 22.04 and 24.04). Check it again
+before upgrading Ceph or Ubuntu.
 
 **Option A: on the Pi, still booted from the SD card (no extra hardware):**
 
@@ -606,8 +607,8 @@ scrape_configs:
       - targets: [192.168.30.10:9926, 192.168.30.11:9926, 192.168.30.12:9926]
   # All three nodes: the MGRs move between them. A node without a MGR refuses the
   # connection, so its target is down. Every scrape makes the active MGR collect
-  # the whole cluster state, which costs it memory and CPU (the 21.2.0 leak was
-  # here), so not more often than every 30 s.
+  # the whole cluster state, which costs it memory and CPU (see the 21.2.0 MGR leak
+  # under "Known Ceph bugs"), so not more often than every 30 s.
   - job_name: ceph-mgr
     scrape_interval: 30s
     honor_labels: true
