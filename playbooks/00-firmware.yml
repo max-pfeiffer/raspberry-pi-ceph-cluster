@@ -6,6 +6,9 @@
 - name: Raspberry Pi firmware and boot configuration
   hosts: ceph
   become: true
+  module_defaults:
+    ansible.builtin.apt:
+      lock_timeout: "{{ apt_lock_timeout }}"
   serial: 1
   tasks:
     - name: Configure firmware

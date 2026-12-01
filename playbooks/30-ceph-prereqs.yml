@@ -2,5 +2,8 @@
 - name: Ceph host prerequisites
   hosts: ceph
   become: true
+  module_defaults:
+    ansible.builtin.apt:
+      lock_timeout: "{{ apt_lock_timeout }}"
   roles:
     - ceph_prereqs

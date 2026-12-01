@@ -9,6 +9,11 @@ admin_ssh_public_keys:
 # --- General ----------------------------------------------------------------
 domain: internal
 timezone: Etc/UTC
+# Seconds an apt task waits for the dpkg lock. unattended-upgrades holds it on
+# its daily run and for a long time on a node's first boot, and a run of the
+# playbook must wait for it instead of failing. Applied to every play that
+# installs packages through module_defaults.
+apt_lock_timeout: 1200
 
 # --- Network (UGREEN 2.5 GbE USB adapter) -----------------------------------
 # The only network: Ceph public network (clients, MONs, OSD replication) plus SSH

@@ -2,5 +2,8 @@
 - name: OS baseline
   hosts: ceph
   become: true
+  module_defaults:
+    ansible.builtin.apt:
+      lock_timeout: "{{ apt_lock_timeout }}"
   roles:
     - base
