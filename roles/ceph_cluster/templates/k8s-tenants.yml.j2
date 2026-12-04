@@ -55,12 +55,14 @@
         mgr: "allow rw"
         mds: {{ ('allow r fsname=' ~ fs ~ ' path=/volumes, allow rws fsname=' ~ fs ~ ' path=/volumes/' ~ tenant) | to_json }}
         osd: {{ ('allow rw pool=' ~ _k8s_metadata_pool ~ ' namespace=' ~ tenant) | to_json }}
+    # The node plugin reads ceph-csi's volume journal in the tenant's RADOS namespace
+    # of the metadata pool to find the subvolume of a volume when it mounts it.
     - role: cephfs-node
       entity: {{ ('client.' ~ tenant ~ '-cephfs-node') | to_json }}
       caps:
         mon: {{ ('allow r fsname=' ~ fs) | to_json }}
         mgr: "allow rw"
         mds: {{ ('allow rws fsname=' ~ fs ~ ' path=/volumes/' ~ tenant) | to_json }}
-        osd: {{ ('allow rw pool=' ~ cephfs_data_pool) | to_json }}
+        osd: {{ ('allow rw pool=' ~ cephfs_data_pool ~ ', allow r pool=' ~ _k8s_metadata_pool ~ ' namespace=' ~ tenant) | to_json }}
 {%   endif %}
 {% endfor %}
