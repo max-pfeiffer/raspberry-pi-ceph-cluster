@@ -64,6 +64,17 @@ ceph_config:
   - { who: mon, option: mon_memory_target, value: "1073741824" }      # 1 GiB
   - { who: mds, option: mds_cache_memory_limit, value: "1073741824" } # 1 GiB
   - { who: mon, option: mon_allow_pool_delete, value: "false" }
+  # The MGR prometheus module caches the metrics for this interval, it must match the
+  # scrape interval of the Prometheus that scrapes it, 30 s (see "Monitoring" in the
+  # README). Its default is 15 s. Ceph stores this float option as 30.000000, the value is
+  # written the same way, so that make ceph does not set it again on every run.
+  - { who: mgr, option: mgr/prometheus/scrape_interval, value: "30.000000" }
+  # Per-image RBD statistics of the Kubernetes tenants' pools, for the RBD dashboards of
+  # the ceph-mixin. Off by default because of their cardinality, a few hundred volumes
+  # are no problem.
+  - who: mgr
+    option: mgr/prometheus/rbd_stats_pools
+    value: "{% for cluster in ceph_k8s_clusters %}k8s-{{ cluster.name }}-rbd{{ ',' if not loop.last }}{% endfor %}"
 # Appended to ceph_config, to add options without repeating the list.
 ceph_config_extra: []
 

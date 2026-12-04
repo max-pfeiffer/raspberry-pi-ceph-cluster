@@ -594,27 +594,45 @@ external Prometheus scrapes. Here that's a Kubernetes cluster in `192.168.20.0/2
 | 9926 | ceph-exporter (counters of the Ceph daemons on the node) | every node |
 | 9283 | MGR prometheus module (cluster health, pools, PGs, OSDs) | the 2 MGR nodes; the standby answers with no metrics |
 
-A scrape configuration for it:
+A scrape configuration for it, with the labels cephadm's own Prometheus sets, which the
+dashboards and rules of the ceph-mixin expect: `cluster` is the fsid (`ceph fsid`),
+`instance` the hostname, and the MGR module is the job `ceph`:
 
 ```yaml
 scrape_configs:
   - job_name: ceph-node
     static_configs:
-      - targets: [192.168.30.10:9100, 192.168.30.11:9100, 192.168.30.12:9100]
+      - targets: [192.168.30.10:9100]
+        labels: {cluster: <fsid>, instance: ceph1}
+      - targets: [192.168.30.11:9100]
+        labels: {cluster: <fsid>, instance: ceph2}
+      - targets: [192.168.30.12:9100]
+        labels: {cluster: <fsid>, instance: ceph3}
   - job_name: ceph-exporter
     honor_labels: true
-    static_configs:
-      - targets: [192.168.30.10:9926, 192.168.30.11:9926, 192.168.30.12:9926]
+    static_configs:   # the same three targets and labels on port 9926
   # All three nodes: the MGRs move between them. A node without a MGR refuses the
   # connection, so its target is down. Every scrape makes the active MGR collect
   # the whole cluster state, which costs it memory and CPU (see the 21.2.0 MGR leak
-  # under "Known Ceph bugs"), so not more often than every 30 s.
-  - job_name: ceph-mgr
+  # under "Known Ceph bugs"), so not more often than every 30 s. The module caches the
+  # metrics for mgr/prometheus/scrape_interval, which is set to the same 30 s.
+  - job_name: ceph
     scrape_interval: 30s
     honor_labels: true
-    static_configs:
-      - targets: [192.168.30.10:9283, 192.168.30.11:9283, 192.168.30.12:9283]
+    static_configs:   # the same three targets and labels on port 9283
 ```
+
+`make ceph` sets two options of the MGR's prometheus module (`ceph_config` in
+`roles/ceph_cluster/defaults/main.yml`):
+
+* `mgr/prometheus/scrape_interval` = 30: the module caches the metrics for this long, it
+  must match the scrape interval of the Prometheus (the module's default is 15 s).
+* `mgr/prometheus/rbd_stats_pools`: the RBD pools of the Kubernetes tenants, so the RBD
+  dashboards of the ceph-mixin show per-image statistics. They are off by default
+  because of their cardinality.
+
+The module reads both only on start: after changing them, fail over the MGR with
+`ceph mgr fail`.
 
 Points to keep in mind:
 
@@ -626,6 +644,9 @@ Points to keep in mind:
   memory, memory that is steadily running out (a leak), out-of-memory kills, full zram
   swap, and exporters that can't be scraped. Its expressions select the node-exporters
   by `job="ceph-node"`, as in the configuration above.
+* **The `nodes` alerts of the ceph-mixin** select all node-exporter metrics without a
+  job. If the Prometheus also scrapes other machines, e.g. Kubernetes nodes, leave the
+  group out, the memory alerts cover the Ceph nodes.
 * **Notifications:** configure the receivers (e.g. ntfy) in your Alertmanager.
   `ceph_alertmanager_webhook_urls` only applies to the on-cluster Alertmanager.
 * **Don't store the monitoring on Ceph:** with its data on a Ceph RBD or CephFS volume,
